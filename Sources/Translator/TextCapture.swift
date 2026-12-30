@@ -91,7 +91,8 @@ import SelectedTextKit
         try await Task.detached(priority: .userInitiated) {
             let request = VNRecognizeTextRequest()
             request.recognitionLevel = .accurate
-            request.recognitionLanguages = ["en-US", "zh-Hans"]
+            // English-first can drop Chinese lines or turn Han characters into Latin noise.
+            request.recognitionLanguages = ["zh-Hans", "en-US"]
             request.usesLanguageCorrection = true
             try VNImageRequestHandler(url: file).perform([request])
             let text = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")

@@ -60,7 +60,10 @@ Chrome 扩展只在主动点击后处理当前页面，单次最多翻译 60 个
 ./scripts/test.sh
 ./scripts/integration-test.sh
 ./scripts/check-offline.sh
+./scripts/evaluate-offline.sh
 ```
+
+`evaluate-offline.sh` 用真实 Apple Translation、系统词典和 Vision 测试合成样例。它用 `sandbox-exec` 禁止评测进程联网，不下载语言包，不访问应用密钥，不启动音频。逐句结果写入本机 `dist/offline-evaluation.md`。词典覆盖率和专业术语一致性随词典配置和模型版本变化。术语提示只在评测中试验。
 
 [验收记录](VALIDATION.md) 说明了各脚本使用的真实服务、模拟数据和测试范围。
 
