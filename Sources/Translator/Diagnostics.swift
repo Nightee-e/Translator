@@ -134,34 +134,3 @@ import UniformTypeIdentifiers
         guard CGImageDestinationFinalize(dest) else { throw CoreError.message("无法写入 PNG 测试图片") }
     }
 }
-
-struct LocalDiagnosticView: View {
-    @ObservedObject var diagnostic: LocalDiagnostics
-    var body: some View {
-        GroupBox("本机诊断") {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("使用合成测试数据，检查本地翻译、OCR、权限和语音模型。不上传、不录音、不下载。")
-                    .font(.caption).foregroundStyle(.secondary)
-                HStack {
-                    Button(diagnostic.running ? "检测中…" : "运行本机诊断") { diagnostic.run() }
-                        .disabled(diagnostic.running)
-                    if diagnostic.running { ProgressView().controlSize(.small) }
-                    else if let date = diagnostic.lastRun {
-                        Text(date.formatted(date: .numeric, time: .standard)).font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("复制结果") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(diagnostic.summary, forType: .string)
-                    }.disabled(diagnostic.running || diagnostic.lastRun == nil)
-                }
-                ForEach(diagnostic.checks) { check in
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(check.id).font(.caption.weight(.semibold))
-                        Text(check.result).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                    }.frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }.padding(6)
-        }
-    }
-}

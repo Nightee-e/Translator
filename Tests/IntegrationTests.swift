@@ -46,10 +46,11 @@ final class MemoryPreferences: TranslationPreferences {
         let args = CommandLine.arguments
         do {
             if args.contains("--engine") { try await engineTests() }
+            else if args.contains("--model") { try await modelTests() }
             else if args.contains("--pcm") { try await pcmTests() }
             else if args.contains("--bridge") { try await bridgeTests() }
             else if args.contains("--ocr") { try await ocrTests() }
-            else { print("Use --engine, --pcm, --bridge, or --ocr") }
+            else { print("Use --engine, --model, --pcm, --bridge, or --ocr") }
         } catch {
             print("ERROR: \(String(reflecting: error)); \(error.localizedDescription)")
             exit(1)
@@ -58,6 +59,37 @@ final class MemoryPreferences: TranslationPreferences {
     static func check(_ condition: Bool, _ label: String) throws {
         guard condition else { throw CoreError.message("FAIL: " + label) }
         print("PASS: " + label)
+    }
+
+    @MainActor static func modelTests() async throws {
+        let service = FixtureService()
+        let model = Model(engine: service.engine(MemoryPreferences()))
+        model.tab = .browser
+        model.toggleSettings()
+        try check(model.tab == .settings, "open settings")
+        model.toggleSettings()
+        try check(model.tab == .browser && !model.browser.enabled, "return to previous mode without starting the bridge")
+        model.tab = .audio
+        try check(!model.audio.preparing && !model.audio.running, "navigation never starts audio")
+        model.openInput()
+        model.input = "Sample"
+        model.translate()
+        while model.busy { await Task.yield() }
+        try check(model.output == "LOCAL: Sample" && model.provider == "Apple 离线", "show result with compact provider label")
+        model.swapLanguages()
+        try check(model.direction == .zhToEn && model.input == "LOCAL: Sample" && model.output.isEmpty, "swap uses existing result as input")
+        try check(!model.busy && model.provider.isEmpty && service.offlineCalls == 1 && service.calls.isEmpty, "swap cannot submit another request")
+        model.input = "新内容"
+        model.swapLanguages()
+        try check(model.input == "新内容" && model.direction == .enToZh, "swapping before translation preserves a draft")
+        model.translate()
+        model.input = "Edited"
+        await Task.yield()
+        try check(!model.busy && model.output.isEmpty && model.status.isEmpty, "edit cancels obsolete translation")
+        model.translate()
+        while model.busy { await Task.yield() }
+        model.input = ""
+        try check(model.output.isEmpty && model.provider.isEmpty && !model.busy, "clear resets the shared translation state")
     }
 
     @MainActor static func engineTests() async throws {

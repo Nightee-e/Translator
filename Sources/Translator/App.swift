@@ -1,28 +1,70 @@
 import AppKit
 import SwiftUI
+import Combine
 
-@MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate {
     private var statusItem: NSStatusItem!
     private var window: NSWindow!
     private var overlay: NSPanel?
     private var quick: NSPanel?
     private var hotkeys: Hotkeys?
     private var model: Model!
+    private var tabObservation: AnyCancellable?
+    private let modesID = NSToolbarItem.Identifier("Translator.modes")
+    private let settingsID = NSToolbarItem.Identifier("Translator.settings")
+    private lazy var modes = NSToolbarItemGroup(itemIdentifier: modesID,
+        titles: Tab.modes.map(\.rawValue), selectionMode: .selectOne, labels: nil,
+        target: self, action: #selector(selectMode))
+    private lazy var preferences = NSToolbarItem(itemIdentifier: settingsID)
     func applicationDidFinishLaunching(_ notification: Notification) {
-        model = Model()
+        model = Model(engine: Engine())
         model.show = { [weak self] in self?.showWindow() }
         model.showOverlay = { [weak self] in self?.showCaptions() }
         model.showQuick = { [weak self] in self?.showQuickPanel() }
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 880, height: 600),
+        let size = NSSize(width: 820, height: 474)
+        window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = "Translator"
+        window.titleVisibility = .hidden
+        window.toolbarStyle = .unified
+        window.titlebarSeparatorStyle = .none
+        let toolbar = NSToolbar(identifier: "Translator")
+        toolbar.displayMode = .iconOnly
+        toolbar.centeredItemIdentifiers = [modesID]
+        toolbar.delegate = self
+        window.toolbar = toolbar
+        tabObservation = model.$tab.sink { [weak self] tab in
+            guard let self else { return }
+            if let index = Tab.modes.firstIndex(of: tab) {
+                window.title = "Translator"
+                window.titleVisibility = .hidden
+                if !toolbar.items.contains(where: { $0.itemIdentifier == self.modesID }) {
+                    toolbar.insertItem(withItemIdentifier: modesID, at: 1)
+                }
+                modes.selectedIndex = index
+            } else if let index = toolbar.items.firstIndex(where: { $0.itemIdentifier == self.modesID }) {
+                toolbar.removeItem(at: index)
+                window.title = "设置"
+                window.titleVisibility = .visible
+            }
+            let action = tab == .settings ? "完成设置" : "设置"
+            preferences.image = NSImage(systemSymbolName: tab == .settings ? "checkmark" : "gearshape",
+                                        accessibilityDescription: action)
+            preferences.label = action
+            preferences.toolTip = action
+        }
         window.isReleasedWhenClosed = false
-        window.contentViewController = NSHostingController(rootView: RootView(model: model))
-        window.minSize = NSSize(width: 760, height: 510); window.center()
+        let host = NSHostingController(rootView: RootView(model: model))
+        host.sizingOptions = []
+        window.contentViewController = host
+        window.contentMinSize = NSSize(width: 520, height: 412)
+        window.setContentSize(size)
+        window.center()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem.button?.image = NSImage(systemSymbolName: "character.bubble", accessibilityDescription: "Translator")
         let menu = NSMenu()
-        menu.addItem(NSMenuItem(title: "输入翻译  ⌘⇧T", action: #selector(text), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "文本翻译", action: #selector(text), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "快速翻译  ⌘⇧T", action: #selector(showQuickPanel), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "截图 OCR  ⌘⇧O", action: #selector(ocr), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "实时字幕", action: #selector(audio), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "显示悬浮字幕", action: #selector(showCaptions), keyEquivalent: ""))
@@ -39,18 +81,47 @@ import SwiftUI
         if let failed = hotkeys?.failed, !failed.isEmpty { model.status = "部分全局快捷键被占用（\(failed)）" }
         showWindow()
     }
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [.flexibleSpace, modesID, .flexibleSpace, settingsID]
+    }
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        toolbarDefaultItemIdentifiers(toolbar)
+    }
+    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
+                 willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        if id == modesID {
+            modes.label = "翻译模式"
+            modes.controlRepresentation = .expanded
+            return modes
+        }
+        if id == settingsID {
+            preferences.target = self
+            preferences.action = #selector(toggleSettings)
+            return preferences
+        }
+        return nil
+    }
+    @objc private func selectMode() {
+        guard Tab.modes.indices.contains(modes.selectedIndex) else { return }
+        model.tab = Tab.modes[modes.selectedIndex]
+    }
+    @objc private func toggleSettings() { model.toggleSettings() }
     private func showWindow() {
+        quick?.orderOut(nil)
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
     }
-    private func showQuickPanel() {
+    @objc private func showQuickPanel() {
         let panel: NSPanel
         if let quick { panel = quick }
         else {
-            panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 365), styleMask: [.titled, .closable, .resizable, .utilityWindow], backing: .buffered, defer: false)
+            panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 430, height: 360), styleMask: [.titled, .closable, .resizable, .utilityWindow], backing: .buffered, defer: false)
             panel.title = "快速翻译"; panel.isReleasedWhenClosed = false; panel.level = .floating
-            panel.contentViewController = NSHostingController(rootView: QuickView(model: model))
-            panel.minSize = NSSize(width: 400, height: 300)
+            let host = NSHostingController(rootView: TranslationView(model: model, engine: model.engine, quick: true))
+            host.sizingOptions = []
+            panel.contentViewController = host
+            panel.contentMinSize = NSSize(width: 360, height: 310)
+            panel.setContentSize(NSSize(width: 430, height: 360))
             panel.hidesOnDeactivate = false
             quick = panel
         }
@@ -78,6 +149,7 @@ import SwiftUI
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.hidesOnDeactivate = false
         panel.contentViewController = NSHostingController(rootView: OverlayView(audio: model.audio))
+        panel.contentMinSize = NSSize(width: 320, height: 100)
         if let screen = NSScreen.main {
             let frame = screen.visibleFrame
             panel.setFrameOrigin(NSPoint(x: frame.midX - 300, y: frame.minY + 60))

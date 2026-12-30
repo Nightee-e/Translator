@@ -52,4 +52,28 @@ function invoke(msg=valid,source=sender){
   error=new Error('fixture connection refused');out=await invoke();
   check(out.error==='fixture connection refused','bridge transport failure displayed');
   console.log(count+' worker checks passed (mock Chrome and transport, not actual browser)');
+  const html=fs.readFileSync('BrowserExtension/popup.html','utf8');
+  const directions=[...html.matchAll(/<option value="([^"]+)"/g)].map(m=>m[1]);
+  assert.deepEqual(directions,['英 → 中','中 → 英']);
+  assert.match(html,/<input[^>]+type="password"/);
+  const fields=Object.fromEntries([...html.matchAll(/id="([^"]+)"/g)].map(m=>[m[1],{}]));
+  const scripts=[];
+  const popupChrome={
+    storage:{session:{get:async()=>({token}),set:async()=>{}}},
+    tabs:{query:async()=>[{id:1}]},
+    scripting:{executeScript:async request=>scripts.push(request)}
+  };
+  vm.runInNewContext(fs.readFileSync('BrowserExtension/popup.js','utf8'),{
+    chrome:popupChrome,document:{getElementById:id=>fields[id]}
+  });
+  await Promise.resolve();
+  for (const direction of directions) {
+    fields.direction.value=direction;
+    await fields.translate.onclick();
+    assert.equal(scripts.at(-1)?.args[0],direction);
+  }
+  await fields.clear.onclick();
+  assert.equal(scripts.length,3);
+  assert.ok(fields.status.textContent.includes('已清除'));
+  console.log('Popup controls and both language directions passed (mock Chrome).');
 })().catch(e=>{console.error(e);process.exitCode=1;});

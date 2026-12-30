@@ -1,8 +1,30 @@
 <!doctype html>
-<html lang="zh-CN"><meta charset="utf-8"><link rel="stylesheet" href="popup.css">
-<body><h2>Translator</h2><p>在 Mac 应用的网页翻译页启动连接，粘贴会话令牌。</p>
-<label for="token">连接令牌</label><input id="token" type="password" autocomplete="off">
-<label for="direction">翻译方向</label><select id="direction"><option>英 → 中</option><option>中 → 英</option></select>
-<button id="translate">翻译当前页面（前 60 段）</button>
-<button id="clear">移除译文 / 停止</button><p id="status" role="status"></p>
-<script src="popup.js"></script></body></html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>网页翻译</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <main>
+    <h1>网页翻译</h1>
+    <section aria-label="翻译选项">
+      <label>翻译方向
+        <select id="direction">
+          <option value="英 → 中">英语 → 简体中文</option>
+          <option value="中 → 英">简体中文 → 英语</option>
+        </select>
+      </label>
+      <label>会话令牌
+        <input id="token" type="password" placeholder="粘贴令牌" autocomplete="off" spellcheck="false" aria-describedby="hint">
+      </label>
+    </section>
+    <p id="hint">在 Mac 的 Translator 中打开“网页翻译”，启动连接并复制令牌。</p>
+    <p id="status" role="status"></p>
+    <button id="translate">翻译当前页面</button>
+    <button id="clear">停止并移除译文</button>
+    <p class="limit">每次最多翻译 60 个段落</p>
+  </main>
+  <script src="popup.js"></script>
+</body>
+</html>

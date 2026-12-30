@@ -1,1 +1,34 @@
-body{font:13px -apple-system,BlinkMacSystemFont,sans-serif;width:290px;padding:15px;margin:0;color:#26334b;background:#f6f7fb}h2{font-size:19px;margin:0 0 8px}p{line-height:1.5;color:#5f6a7f}label{display:block;margin:10px 0 4px}input,select{box-sizing:border-box;width:100%;padding:8px;border:1px solid #b6c0d0;border-radius:6px;background:white}button{width:100%;margin-top:9px;padding:10px;border:0;border-radius:6px;background:#235bc6;color:white;cursor:pointer}#clear{background:#dde4f1;color:#26334b}
+:root {
+  color-scheme: light dark;
+  --accent: light-dark(#0069d9, #0a84ff);
+  --secondary: light-dark(#606168, #b4b4bb);
+  --surface: light-dark(#f3f3f5, #303034);
+  --line: light-dark(#dddde1, #49494e);
+}
+body {
+  margin: 0;
+  width: 322px;
+  font: 13px/1.5 -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  background: light-dark(#fff, #202023);
+  color: light-dark(#1d1d1f, #f5f5f7);
+}
+main { padding: 18px; }
+h1 { font-size: 18px; font-weight: 600; margin: 0 0 14px; }
+section { background: var(--surface); border-radius: 14px; padding: 0 12px; }
+label { display: flex; align-items: center; justify-content: space-between; min-height: 42px; }
+label + label { border-top: 1px solid var(--line); }
+input, select, button { font: inherit; border: 0; background: transparent; border-radius: 6px; }
+input, select { color: inherit; padding: 4px; text-align: right; width: 162px; box-sizing: border-box; }
+select { cursor: pointer; color: light-dark(#0065ce, #66afff); }
+option { background: Canvas; color: CanvasText; }
+p { font-size: 12px; color: var(--secondary); margin: 9px 3px 16px; overflow-wrap: anywhere; }
+#status:empty { display: none; }
+#status { color: inherit; }
+button { border-radius: 18px; width: 100%; padding: 8px 0; cursor: pointer; font-weight: 500; }
+#translate { background: var(--accent); color: #fff; }
+#clear { margin-top: 6px; color: inherit; }
+#clear:hover { background: var(--surface); }
+#translate:hover { filter: brightness(1.08); }
+button:active { opacity: .8; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.limit { text-align: center; margin: 5px 0 0; }
