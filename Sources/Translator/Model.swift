@@ -23,6 +23,7 @@ enum Tab: String, CaseIterable, Identifiable {
     let engine: Engine
     let audio: AudioController
     let browser: BrowserBridge
+    let diagnostics = LocalDiagnostics()
     @Published var tab = Tab.text
     @Published var input = ""
     @Published var output = ""

@@ -7,6 +7,7 @@ import CoreText
 import ImageIO
 import UniformTypeIdentifiers
 import Vision
+import CoreML
 
 final class MemoryPreferences: TranslationPreferences {
     var values: [String: Any] = [:]
@@ -282,7 +283,13 @@ final class MemoryPreferences: TranslationPreferences {
                     r.recognitionLevel = level
                     r.recognitionLanguages = languages
                     r.usesLanguageCorrection = false
-                    if cpuOnly { r.usesCPUOnly = true }
+                    if cpuOnly {
+                        for (stage, devices) in try r.supportedComputeStageDevices {
+                            guard let cpu = devices.first(where: { if case .cpu = $0 { return true }; return false })
+                            else { throw CoreError.message("No CPU available for Vision stage \(stage)") }
+                            r.setComputeDevice(cpu, for: stage)
+                        }
+                    }
                     let supported = try r.supportedRecognitionLanguages()
                     print("Vision diagnostic [\(label)] languages: \(supported.count)")
                     try VNImageRequestHandler(cgImage: image).perform([r])

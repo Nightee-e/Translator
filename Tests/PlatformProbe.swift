@@ -1,31 +1,34 @@
 import Foundation
-import Speech
-import Translation
-import Vision
 
+// Probe the installed Apple provider directly. Never use the settings, Keychain,
+// cloud transport or translation cache of the running application.
 @main struct PlatformProbe {
-    static func main() async {
+    @MainActor static func main() async {
         setbuf(stdout, nil)
-        if !CommandLine.arguments.contains("--translation-only") {
-        print("SpeechTranscriber.isAvailable = \(SpeechTranscriber.isAvailable)")
-        for id in ["en-US", "zh-CN"] {
-            let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier:id))
-            if let locale {
-                let module = SpeechTranscriber(locale: locale, preset: .timeIndexedProgressiveTranscription)
-                print("\(id): \(await AssetInventory.status(forModules:[module]))")
-            } else { print("\(id): unsupported") }
+        let arguments = CommandLine.arguments
+        if arguments.contains("--speech-only") {
+            await reportSpeechModels()
+            return
         }
-        }
-        if CommandLine.arguments.contains("--speech-only") { return }
-        let en = Locale.Language(identifier:"en-US"), zh = Locale.Language(identifier:"zh-CN")
-        let state = await LanguageAvailability().status(from: en, to: zh)
-        print("Apple Translation English→Chinese: \(state)")
-        if state == .installed {
+
+        var failed = false
+        for direction in Direction.allCases {
+            print("Testing Apple \(direction.rawValue): \(OfflineSample(direction).source)")
             do {
-                let session = TranslationSession(installedSource: en, target: zh)
-                let result = try await session.translate("Measure the voltage across the working electrode.")
-                print("Offline translation: \(result.targetText)")
-            } catch { print("Offline translation failed: \(error.localizedDescription)") }
-        } else { print("Offline translation not tested: language assets not installed or unavailable.") }
+                let result = try await LocalDiagnostics.translation(direction)
+                print("PASS: \(direction.rawValue) · \(result)")
+            } catch {
+                print("FAIL: \(direction.rawValue) · \(error.localizedDescription)")
+                failed = true
+            }
+        }
+        if !arguments.contains("--translation-only") { await reportSpeechModels() }
+        if failed { exit(1) }
+    }
+
+    private static func reportSpeechModels() async {
+        for direction in Direction.allCases {
+            print("\(direction.sourceLocale): \(await LocalDiagnostics.speechStatus(direction))")
+        }
     }
 }

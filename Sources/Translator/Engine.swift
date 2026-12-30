@@ -53,6 +53,11 @@ protocol TranslationPreferences: AnyObject {
 }
 extension UserDefaults: TranslationPreferences {}
 
+extension Direction {
+    var appleSource: Locale.Language { Locale.Language(identifier: sourceLocale) }
+    var appleTarget: Locale.Language { Locale.Language(identifier: targetLocale) }
+}
+
 @MainActor final class Engine: ObservableObject {
     @Published var endpoint: String { didSet { defaults.set(endpoint, forKey: "endpoint") } }
     @Published var cloudEnabled: Bool { didSet { defaults.set(cloudEnabled, forKey: "cloud") } }
@@ -64,7 +69,6 @@ extension UserDefaults: TranslationPreferences {}
     @Published private(set) var hasKey = false
     @Published var keyDraft = ""
     @Published var settingsFeedback = ""
-    @Published var downloadConfig: TranslationSession.Configuration?
     private let defaults: TranslationPreferences
     private let readCredential: () -> String
     private let writeCredential: (String) throws -> Void
@@ -127,14 +131,28 @@ extension UserDefaults: TranslationPreferences {}
             cache.set(offlineKey, result); return result
         } catch { try Task.checkCancellation(); throw CoreError.message("\(reason)；本地翻译不可用：\(error.localizedDescription)") }
     }
-    static func appleTranslate(_ text: String, _ direction: Direction) async throws -> String {
-        let source = Locale.Language(identifier: direction.sourceLocale)
-        let target = Locale.Language(identifier: direction.targetLocale)
-        guard await LanguageAvailability().status(from: source, to: target) == .installed else {
-            throw CoreError.message("请在设置中下载中英离线语言包。")
+    static func requireAppleAssets(_ direction: Direction) async throws {
+        let state = await LanguageAvailability().status(from: direction.appleSource, to: direction.appleTarget)
+        try Task.checkCancellation()
+        switch state {
+        case .installed: return
+        case .supported:
+            throw CoreError.message("\(direction.rawValue) 离线语言包尚未就绪，请在设置中下载或稍后重试。")
+        case .unsupported:
+            throw CoreError.message("当前系统不支持 \(direction.rawValue) 离线翻译。")
+        @unknown default:
+            throw CoreError.message("无法确认 \(direction.rawValue) 离线语言包状态。")
         }
-        let local = TranslationSession(installedSource: source, target: target)
-        return try await local.translate(text).targetText
+    }
+    static func appleTranslate(_ text: String, _ direction: Direction) async throws -> String {
+        try await requireAppleAssets(direction)
+        let local = TranslationSession(installedSource: direction.appleSource, target: direction.appleTarget)
+        let result = try await local.translate(text).targetText
+        try Task.checkCancellation()
+        guard !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw CoreError.message("Apple 离线翻译返回空译文。")
+        }
+        return result
     }
     private func cloud(_ text: String, direction: Direction, glossary: [Term]) async throws -> TranslationResult {
         let url = try QwenRequest.endpoint(endpoint)

@@ -2,8 +2,33 @@ import SwiftUI
 import Translation
 import AppKit
 
+// Keep the download attached to the window even when the user switches tabs.
+@MainActor final class OfflinePreparation: ObservableObject {
+    @Published private(set) var configuration: TranslationSession.Configuration?
+    @Published private(set) var feedback = ""
+
+    func request() {
+        guard configuration == nil else { return }
+        feedback = "正在准备语言包…"
+        let pair = Direction.enToZh
+        configuration = .init(source: pair.appleSource, target: pair.appleTarget)
+    }
+
+    func prepare(_ session: TranslationSession) async {
+        defer { configuration = nil }
+        do {
+            try await session.prepareTranslation()
+            for direction in Direction.allCases { try await Engine.requireAppleAssets(direction) }
+            feedback = "中英双向语言包已就绪。可运行本机诊断检查实际译文。"
+        } catch is CancellationError {
+            feedback = "已取消准备语言包。"
+        } catch { feedback = error.localizedDescription }
+    }
+}
+
 struct RootView: View {
     @ObservedObject var model: Model
+    @StateObject private var preparation = OfflinePreparation()
     var body: some View {
         HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 14) {
@@ -37,10 +62,11 @@ struct RootView: View {
                 case .text: TextView(model: model)
                 case .audio: AudioView(audio: model.audio, model: model)
                 case .browser: BrowserView(bridge: model.browser, model: model)
-                case .settings: SettingsView(engine: model.engine)
+                case .settings: SettingsView(engine: model.engine, diagnostics: model.diagnostics, preparation: preparation)
                 }
             }.padding(26).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }.frame(minWidth: 760, minHeight: 510)
+        .translationTask(preparation.configuration) { session in await preparation.prepare(session) }
     }
 }
 
@@ -229,6 +255,8 @@ struct BrowserView: View {
 }
 struct SettingsView: View {
     @ObservedObject var engine: Engine
+    let diagnostics: LocalDiagnostics
+    @ObservedObject var preparation: OfflinePreparation
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
@@ -243,11 +271,14 @@ struct SettingsView: View {
                             Button("保存") { do { try engine.saveKey(engine.keyDraft.trimmingCharacters(in: .whitespacesAndNewlines)); engine.keyDraft = ""; engine.settingsFeedback = "已保存至 Keychain" } catch { engine.settingsFeedback = error.localizedDescription } }.disabled(engine.keyDraft.isEmpty)
                             Button("删除") { do { try engine.saveKey(""); engine.keyDraft = ""; engine.settingsFeedback = "密钥已删除" } catch { engine.settingsFeedback = error.localizedDescription } }.disabled(!engine.hasKey)
                         }
-                        Button("下载中英离线语言包") {
-                            if engine.downloadConfig == nil { engine.downloadConfig = .init(source: Locale.Language(identifier: "en"), target: Locale.Language(identifier: "zh-Hans")) }
-                            else { engine.downloadConfig?.invalidate() }
-                        }
                         Text(engine.settingsFeedback).font(.caption).foregroundStyle(.secondary)
+                        Divider()
+                        HStack {
+                            Button("下载中英离线语言包") { preparation.request() }
+                                .disabled(preparation.configuration != nil)
+                            if preparation.configuration != nil { ProgressView().controlSize(.small) }
+                        }
+                        Text(preparation.feedback).font(.caption).foregroundStyle(.secondary)
                     }.padding(6)
                 }
                 GroupBox("费用控制") {
@@ -262,7 +293,7 @@ struct SettingsView: View {
                 GroupBox("专业术语（英文=中文，每行一项）") {
                     TextEditor(text: $engine.terms).font(.system(.body, design: .monospaced)).frame(minHeight: 100)
                 }
-                LocalDiagnosticView()
+                LocalDiagnosticView(diagnostic: diagnostics)
                 GroupBox("系统权限") {
                     VStack(alignment: .leading, spacing: 8) {
                         Button("请求辅助功能权限") { TextCapture.requestAccessibility() }
@@ -270,9 +301,6 @@ struct SettingsView: View {
                     }.frame(maxWidth: .infinity, alignment: .leading).padding(6)
                 }
             }
-        }.translationTask(engine.downloadConfig) { session in
-            do { try await session.prepareTranslation(); engine.settingsFeedback = "离线语言包已就绪" }
-            catch { engine.settingsFeedback = error.localizedDescription }
         }
     }
 }

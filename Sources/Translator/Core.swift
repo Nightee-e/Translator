@@ -9,6 +9,36 @@ enum Direction: String, CaseIterable, Codable, Sendable {
     var targetLocale: String { self == .enToZh ? "zh-CN" : "en-US" }
 }
 
+// Only for the fixed diagnostic sentences. Never impose terminology on user text.
+struct OfflineSample {
+    let source: String
+    private let expectedTerms: [String]
+
+    init(_ direction: Direction) {
+        switch direction {
+        case .enToZh:
+            source = "Measure the voltage across the working electrode."
+            expectedTerms = ["工作电极", "电压"]
+        case .zhToEn:
+            source = "请测量工作电极两端的电压。"
+            expectedTerms = ["working electrode", "voltage"]
+        }
+    }
+
+    func validate(_ translation: String) throws -> String {
+        let text = translation.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !text.localizedCaseInsensitiveContains(source) else {
+            throw CoreError.message("译文为空或包含完整原文。")
+        }
+        let normalized = text.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
+        let missing = expectedTerms.filter { !normalized.contains($0) }
+        guard missing.isEmpty else {
+            throw CoreError.message("请核对译文「\(text)」，未匹配到 \(missing.joined(separator: "、"))。")
+        }
+        return text
+    }
+}
+
 struct Term: Codable, Hashable, Sendable {
     let source: String
     let target: String

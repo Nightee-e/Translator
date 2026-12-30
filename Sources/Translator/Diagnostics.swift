@@ -25,10 +25,17 @@ import UniformTypeIdentifiers
     private var timers = [Int: Task<Void, Never>]()
     private var runID = UUID()
     var running: Bool { checks.contains { $0.running } }
+    @Published private(set) var lastRun: Date?
+    var summary: String {
+        guard let lastRun else { return "" }
+        let rows = checks.map { "\($0.id)：\($0.result)" }
+        return (["本机诊断 \(lastRun.formatted(date: .numeric, time: .standard))"] + rows).joined(separator: "\n")
+    }
 
     func run() {
         guard !running else { return }
         runID = UUID()
+        lastRun = Date()
         checks[0].result = AXIsProcessTrusted() ? "已授权" : "未授权"
         checks[1].result = CGPreflightScreenCaptureAccess() ? "已授权" : "未授权或需重新启动应用"
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
@@ -38,8 +45,8 @@ import UniformTypeIdentifiers
         case .restricted: checks[2].result = "受限制"
         @unknown default: checks[2].result = "未知状态"
         }
-        start(3) { try await Self.translation("Measure the voltage across the working electrode.", .enToZh) }
-        start(4) { try await Self.translation("请测量工作电极两端的电压。", .zhToEn) }
+        start(3) { try await Self.translation(.enToZh) }
+        start(4) { try await Self.translation(.zhToEn) }
         start(5) {
             let url = FileManager.default.temporaryDirectory.appendingPathComponent("translator-diagnostic-\(UUID().uuidString).png")
             defer { try? FileManager.default.removeItem(at: url) }
@@ -82,23 +89,28 @@ import UniformTypeIdentifiers
         checks[index].running = false
     }
 
-    private static func translation(_ sample: String, _ direction: Direction) async throws -> String {
-        let result = try await Engine.appleTranslate(sample, direction)
-        let normalized = result.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalized.isEmpty, normalized != sample else {
-            return "未通过：译文为空或与原文相同"
-        }
-        return "已返回译文（人工核对质量）： " + normalized
+    static func translation(_ direction: Direction) async throws -> String {
+        let sample = OfflineSample(direction)
+        let result = try await Engine.appleTranslate(sample.source, direction)
+        return "样句关键词通过： " + (try sample.validate(result))
     }
 
-    private static func speechStatus(_ direction: Direction) async -> String {
+    static func speechStatus(_ direction: Direction) async -> String {
         guard SpeechTranscriber.isAvailable,
               let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: direction.sourceLocale)) else {
             return "不可用：本机语音模块不支持该语种"
         }
         let module = SpeechTranscriber(locale: locale, preset: .timeIndexedProgressiveTranscription)
         let status = await AssetInventory.status(forModules: [module])
-        return status == .installed ? "模型已安装（未采集声音）" : "模型未就绪：\(status)"
+        let label: String
+        switch status {
+        case .installed: label = "已安装"
+        case .supported: label = "支持，尚未安装"
+        case .downloading: label = "下载中"
+        case .unsupported: label = "不支持"
+        @unknown default: label = "状态未知"
+        }
+        return "\(locale.identifier) · \(label)（\(status)，未采集声音）"
     }
 
     private static func createFixture(_ url: URL) throws {
@@ -124,7 +136,7 @@ import UniformTypeIdentifiers
 }
 
 struct LocalDiagnosticView: View {
-    @StateObject private var diagnostic = LocalDiagnostics()
+    @ObservedObject var diagnostic: LocalDiagnostics
     var body: some View {
         GroupBox("本机诊断") {
             VStack(alignment: .leading, spacing: 10) {
@@ -134,12 +146,14 @@ struct LocalDiagnosticView: View {
                     Button(diagnostic.running ? "检测中…" : "运行本机诊断") { diagnostic.run() }
                         .disabled(diagnostic.running)
                     if diagnostic.running { ProgressView().controlSize(.small) }
+                    else if let date = diagnostic.lastRun {
+                        Text(date.formatted(date: .numeric, time: .standard)).font(.caption).foregroundStyle(.secondary)
+                    }
                     Spacer()
                     Button("复制结果") {
-                        let summary = diagnostic.checks.map { "\($0.id)：\($0.result)" }.joined(separator: "\n")
                         NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(summary, forType: .string)
-                    }.disabled(diagnostic.running)
+                        NSPasteboard.general.setString(diagnostic.summary, forType: .string)
+                    }.disabled(diagnostic.running || diagnostic.lastRun == nil)
                 }
                 ForEach(diagnostic.checks) { check in
                     VStack(alignment: .leading, spacing: 3) {

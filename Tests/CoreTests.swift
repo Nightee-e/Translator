@@ -7,6 +7,14 @@ import Foundation
             if !condition() { fatalError("FAIL: \(description)") }
             print("PASS: \(description)"); count += 1
         }
+        let english = OfflineSample(.enToZh), chinese = OfflineSample(.zhToEn)
+        check((try? english.validate("  测量工作电极的电压。\n")) == "测量工作电极的电压。", "English sample checks Chinese terms")
+        check((try? chinese.validate("Check the VOLTAGE across the Working\nElectrode.")) != nil, "Chinese sample allows English case and line breaks")
+        check((try? english.validate(" \n")) == nil, "blank diagnostic translation fails")
+        check((try? chinese.validate(chinese.source)) == nil, "echoed input fails")
+        check((try? english.validate(english.source + " 工作电极 电压")) == nil, "source echoed with terms fails")
+        check((try? chinese.validate("Record the voltage.")) == nil, "missing diagnostic term fails")
+        check((try? english.validate("The voltage is low.")) == nil, "wrong target language fails")
         let rates = Rates(input: 0.7, output: 1.95)
         check(abs(rates.cost(input: 300_000, output: 300_000) - 0.795) < 0.000001, "historical cost estimate")
         var l = Ledger(day: Ledger.dayKey())
