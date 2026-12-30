@@ -1,0 +1,30 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+APP="${1:-dist/Translator.app}"
+mkdir -p .build/ModuleCache "$APP/Contents/"{MacOS,Resources}
+xcrun swiftc -swift-version 5 -target arm64-apple-macos26.0 -module-cache-path "$PWD/.build/ModuleCache" -O -parse-as-library Sources/Translator/*.swift -o "$APP/Contents/MacOS/Translator"
+cat > "$APP/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>Translator</string>
+<key>CFBundleIdentifier</key><string>com.personal.translator</string>
+<key>CFBundleName</key><string>Translator</string>
+<key>CFBundleDisplayName</key><string>Translator</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>0.1.0</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>LSMinimumSystemVersion</key><string>26.0</string>
+<key>LSUIElement</key><true/>
+<key>NSMicrophoneUsageDescription</key><string>仅在用户主动开启麦克风翻译时，本地识别语音。</string>
+<key>NSSpeechRecognitionUsageDescription</key><string>识别系统音频或麦克风语音，生成双语字幕。</string>
+<key>NSScreenCaptureUsageDescription</key><string>用于用户主动开启的系统音频采集和截图OCR。</string>
+<key>NSAudioCaptureUsageDescription</key><string>仅在用户主动开启字幕时采集系统音频。</string>
+</dict></plist>
+PLIST
+cp -R ThirdPartyLicenses "$APP/Contents/Resources/"
+codesign --force --sign - --identifier com.personal.translator "$APP"
+codesign --verify --strict --verbose=2 "$APP"
+plutil -lint "$APP/Contents/Info.plist"
+echo "Built: $APP"

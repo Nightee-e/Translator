@@ -1,0 +1,8 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><link rel="stylesheet" href="popup.css">
+<body><h2>Translator</h2><p>在 Mac 应用的网页翻译页启动连接，粘贴会话令牌。</p>
+<label for="token">连接令牌</label><input id="token" type="password" autocomplete="off">
+<label for="direction">翻译方向</label><select id="direction"><option>英 → 中</option><option>中 → 英</option></select>
+<button id="translate">翻译当前页面（前 60 段）</button>
+<button id="clear">移除译文 / 停止</button><p id="status" role="status"></p>
+<script src="popup.js"></script></body></html>

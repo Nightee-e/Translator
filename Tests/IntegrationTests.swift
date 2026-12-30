@@ -1,0 +1,298 @@
+import Foundation
+import AVFoundation
+import Speech
+import CoreMedia
+import CoreGraphics
+import CoreText
+import ImageIO
+import UniformTypeIdentifiers
+import Vision
+
+final class MemoryPreferences: TranslationPreferences {
+    var values: [String: Any] = [:]
+    func string(forKey key: String) -> String? { values[key] as? String }
+    func bool(forKey key: String) -> Bool { values[key] as? Bool ?? false }
+    func object(forKey key: String) -> Any? { values[key] }
+    func data(forKey key: String) -> Data? { values[key] as? Data }
+    func set(_ value: Any?, forKey key: String) { values[key] = value }
+}
+
+@MainActor final class FixtureService {
+    var key = ""
+    var calls = [URLRequest]()
+    var offlineCalls = 0
+    var responseStatus = 200
+    var failOffline = false
+    var bytes = Data(#"{"choices":[{"message":{"content":"测量阻抗。"}}],"usage":{"prompt_tokens":100,"completion_tokens":50}}"#.utf8)
+    func engine(_ prefs: MemoryPreferences) -> Engine {
+        Engine(defaults: prefs, readCredential: { self.key }, writeCredential: { self.key = $0 },
+               transport: { request in
+                   self.calls.append(request)
+                   let response = HTTPURLResponse(url: request.url!, statusCode: self.responseStatus,
+                                                  httpVersion: "HTTP/1.1", headerFields: ["Content-Type":"application/json"])!
+                   return (self.bytes, response)
+               }, offline: { text, direction in
+                  self.offlineCalls += 1
+                  if self.failOffline { throw CoreError.message("fixture language assets missing") }
+                  return "LOCAL: " + text
+               })
+    }
+}
+
+@main struct IntegrationTests {
+    @MainActor static func main() async {
+        setbuf(stdout, nil)
+        let args = CommandLine.arguments
+        do {
+            if args.contains("--engine") { try await engineTests() }
+            else if args.contains("--pcm") { try await pcmTests() }
+            else if args.contains("--bridge") { try await bridgeTests() }
+            else if args.contains("--ocr") { try await ocrTests() }
+            else { print("Use --engine, --pcm, --bridge, or --ocr") }
+        } catch {
+            print("ERROR: \(String(reflecting: error)); \(error.localizedDescription)")
+            exit(1)
+        }
+    }
+    static func check(_ condition: Bool, _ label: String) throws {
+        guard condition else { throw CoreError.message("FAIL: " + label) }
+        print("PASS: " + label)
+    }
+
+    @MainActor static func engineTests() async throws {
+        let prefs = MemoryPreferences(), service = FixtureService()
+        let engine = service.engine(prefs)
+        try check(!engine.cloudEnabled && !engine.hasKey, "initial offline mode with no credentials")
+        let local = try await engine.translate("Measure the voltage.", direction: .enToZh)
+        try check(local.text.hasPrefix("LOCAL:") && service.calls.isEmpty, "offline path makes no cloud request")
+        _ = try await engine.translate("Measure the voltage.", direction: .enToZh)
+        try check(service.offlineCalls == 1, "offline cache avoids repeated provider call")
+        engine.cloudEnabled = true
+        let noKey = try await engine.translate("New input", direction: .enToZh)
+        try check(noKey.provider.contains("尚未保存 API Key") && service.calls.isEmpty, "enabled cloud without key falls back")
+        try engine.saveKey("fixture-key-not-real")
+        try check(engine.hasKey && service.key == "fixture-key-not-real" && prefs.values.values.allSatisfy { ($0 as? String) != service.key }, "credential writer not preferences")
+        let cloud = try await engine.translate("Measure impedance.", direction: .enToZh)
+        try check(cloud.text == "测量阻抗。" && cloud.provider == "Qwen-MT-Flash", "cloud path decodes fixture response")
+        let request = service.calls.last!
+        let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+        let options = body["translation_options"] as! [String: Any]
+        try check(request.httpMethod == "POST" && request.value(forHTTPHeaderField: "Authorization") == "Bearer fixture-key-not-real", "cloud HTTP authentication")
+        try check((options["terms"] as? [[String:String]])?.first?["target"] == "阻抗", "engine injects matching glossary")
+        try check(engine.usage.requests == 1 && engine.usage.input == 100 && engine.usage.output == 50 && abs(engine.usage.cost - 0.0001675) < 1e-10 && engine.usage.uncertain < 1e-10, "cloud reconciles actual usage")
+        let again = try await engine.translate("Measure impedance.", direction: .enToZh)
+        try check(again.provider.contains("缓存") && service.calls.count == 1, "cloud cache prevents duplicate billing")
+        engine.terms = "impedance=电阻抗"
+        _ = try await engine.translate("Measure impedance.", direction: .enToZh)
+        try check(service.calls.count == 2, "term changes invalidate cloud cache")
+        engine.dailyLimit = 0
+        let budget = try await engine.translate("Budget blocked", direction: .enToZh)
+        try check(budget.provider.contains("达到每日估算预算") && service.calls.count == 2, "budget exhaustion falls back before dispatch")
+        engine.dailyLimit = 1
+        let persisted = service.engine(prefs)
+        try check(persisted.usage == engine.usage, "ledger recovered across engine recreation")
+        service.responseStatus = 503
+        let failed = try await engine.translate("Provider unavailable", direction: .enToZh)
+        try check(failed.provider.contains("503") && engine.usage.uncertain > 0, "HTTP failure preserves uncertain debit and falls back")
+        engine.endpoint = "http://example.invalid/compatible-mode/v1/chat/completions"
+        let denied = try await engine.translate("Bad endpoint", direction: .enToZh)
+        try check(denied.provider.contains("HTTPS") && service.calls.count == 3, "invalid endpoint never receives credentials")
+        service.failOffline = true
+        do {
+            _ = try await engine.translate("Missing assets", direction: .enToZh)
+            throw CoreError.message("FAIL: expected offline error")
+        } catch { try check(error.localizedDescription.contains("fixture language assets missing"), "both providers fail with explicit reason") }
+        let calls = service.calls.count
+        do {
+            _ = try await engine.translate(" \n ", direction: .enToZh)
+            throw CoreError.message("FAIL: expected input error")
+        } catch { try check(error.localizedDescription.contains("非空") && service.calls.count == calls, "empty input rejected before dispatch") }
+        try engine.saveKey("")
+        try check(!engine.hasKey && service.key.isEmpty, "credential deletion state")
+        print("18 engine integration checks passed (fixture providers; no paid or real API calls).")
+    }
+
+    @MainActor static func bridgeTests() async throws {
+        let service = FixtureService()
+        let bridge = BrowserBridge(engine: service.engine(MemoryPreferences()), port: 0)
+        defer { bridge.stop() }
+        func ready() async throws -> UInt16 {
+            for _ in 0..<100 {
+                if bridge.enabled, let port = bridge.boundPort { return port }
+                if bridge.status.hasPrefix("启动失败") { throw CoreError.message(bridge.status) }
+                try await Task.sleep(for: .milliseconds(30))
+            }
+            throw CoreError.message("Loopback listener did not become ready: " + bridge.status)
+        }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 5
+        configuration.timeoutIntervalForResource = 5
+        configuration.connectionProxyDictionary = [:]
+        let client = URLSession(configuration: configuration)
+        defer { client.invalidateAndCancel() }
+        func post(port: UInt16, token: String?, text: String = "Measure voltage", direction: String = "英 → 中",
+                  method: String = "POST", path: String = "/translate") async throws -> (Int, [String: Any]) {
+            var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)" + path)!)
+            request.httpMethod = method
+            if let token { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
+            if method == "POST" {
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                request.httpBody = try JSONSerialization.data(withJSONObject: ["text": text, "direction": direction])
+            }
+            let (data, response) = try await client.data(for: request)
+            guard let http = response as? HTTPURLResponse,
+                  let body = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw CoreError.message("Expected HTTP JSON response")
+            }
+            return (http.statusCode, body)
+        }
+        bridge.start()
+        let port = try await ready()
+        let currentToken = bridge.token
+        try check(port > 0 && !currentToken.isEmpty, "real NWListener binds an isolated loopback port")
+        let missing = try await post(port: port, token: nil)
+        try check(missing.0 == 403 && service.offlineCalls == 0, "missing token denied by real server")
+        let wrong = try await post(port: port, token: "wrong-token")
+        try check(wrong.0 == 403 && service.offlineCalls == 0, "wrong token denied by real server")
+        let result = try await post(port: port, token: currentToken)
+        try check(result.0 == 200 && result.1["translation"] as? String == "LOCAL: Measure voltage" && service.offlineCalls == 1, "real HTTP request reaches fixture translation engine")
+        let again = try await post(port: port, token: currentToken)
+        try check(again.0 == 200 && service.offlineCalls == 1, "HTTP repeated request hits engine cache")
+        let invalid = try await post(port: port, token: currentToken, direction: "invalid")
+        try check(invalid.0 == 400 && service.offlineCalls == 1, "invalid direction rejected before translation")
+        let unexpected = try await post(port: port, token: currentToken, method: "GET", path: "/")
+        try check(unexpected.0 == 404 && service.offlineCalls == 1, "unrecognized HTTP route rejected")
+        let oversized = try await post(port: port, token: currentToken, text: String(repeating: "x", count: 25000))
+        try check(oversized.0 == 400 && service.offlineCalls == 1, "HTTP oversized translation rejected")
+        service.failOffline = true
+        let failed = try await post(port: port, token: currentToken, text: "Uncached failure")
+        try check(failed.0 == 422 && (failed.1["error"] as? String)?.contains("fixture language assets missing") == true, "translation error propagated to HTTP response")
+        bridge.stop()
+        try check(!bridge.enabled && bridge.token.isEmpty && bridge.boundPort == nil, "stopping bridge clears token and listener status")
+        bridge.start()
+        let newPort = try await ready()
+        try check(bridge.token != currentToken, "restarting bridge rotates token")
+        let stale = try await post(port: newPort, token: currentToken)
+        try check(stale.0 == 403, "old token rejected after restart")
+        print("12 real loopback HTTP checks passed (fixture translator; no actual Chrome or paid provider).")
+    }
+
+    static func makePCM(rate: Double, channels: AVAudioChannelCount, frames: AVAudioFrameCount, int16: Bool = false) throws -> AVAudioPCMBuffer {
+        guard let format = AVAudioFormat(commonFormat: int16 ? .pcmFormatInt16 : .pcmFormatFloat32,
+                                         sampleRate: rate, channels: channels, interleaved: false),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames)
+        else { throw CoreError.message("Unable to allocate synthetic PCM") }
+        buffer.frameLength = frames
+        for c in 0..<Int(channels) {
+            for n in 0..<Int(frames) {
+                let wave = sin(Double(n) * 2 * Double.pi * 440 / rate) * 0.25
+                if int16 { buffer.int16ChannelData![c][n] = Int16(wave * Double(Int16.max)) }
+                else { buffer.floatChannelData![c][n] = Float(wave) }
+            }
+        }
+        return buffer
+    }
+
+    static func pcmTests() async throws {
+        print("PCM probe: creating target format")
+        let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: false)!
+        print("PCM probe: target format created")
+        let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy: .bufferingNewest(8))
+        let feeder = try SpeechInput(format: format, continuation: continuation)
+        let unsafeFormat = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
+        do {
+            _ = try SpeechInput(format: unsafeFormat, continuation: continuation)
+            throw CoreError.message("FAIL: float target accepted")
+        } catch { try check(error.localizedDescription.contains("Int16"), "unsupported Float32 feed rejected before AnalyzerInput") }
+        print("PCM probe: allocating synthetic audio")
+        let block = try makePCM(rate: 16_000, channels: 1, frames: 160, int16: true)
+        print("PCM probe: sending copy and mute frames")
+        feeder.send(block)
+        // The capture callback will reuse its original memory. The feeder must copy.
+        block.int16ChannelData![0][1] = 0
+        feeder.setMuted(true)
+        feeder.send(block)
+        feeder.setMuted(false)
+        print("PCM probe: converting 48 kHz stereo to 16 kHz mono")
+        feeder.send(try makePCM(rate: 48_000, channels: 2, frames: 480))
+        print("PCM probe: conversion returned")
+        feeder.finish()
+        feeder.send(block)
+        var inputs: [AnalyzerInput] = []
+        for await input in stream { inputs.append(input) }
+        try check(inputs.count == 3, "PCM stop suppresses subsequent frames")
+        print("PCM probe: reading back AnalyzerInput buffers")
+        let pcm0 = inputs[0].buffer
+        print("PCM probe: first buffer retrieved, frames=\(pcm0.frameLength), format=\(pcm0.format.commonFormat.rawValue)")
+        let pcm1 = inputs[1].buffer
+        let pcm2 = inputs[2].buffer
+        guard let original = pcm0.int16ChannelData, let muted = pcm1.int16ChannelData else {
+            throw CoreError.message("Expected signed 16-bit AnalyzerInput data")
+        }
+        try check(pcm0.frameLength == 160 && abs(Int(original[0][1])) > 10, "PCM same-format copy isolates mutable input")
+        try check(pcm1.frameLength == 160 && (0..<160).allSatisfy { muted[0][$0] == 0 }, "playback feedback gate silences PCM")
+        try check(pcm2.format.sampleRate == 16_000 && pcm2.format.channelCount == 1 && pcm2.format.commonFormat == .pcmFormatInt16 && pcm2.frameLength > 0, "native AVAudioConverter resamples stereo 48 kHz to mono 16 kHz")
+        withExtendedLifetime((pcm0, pcm1, pcm2)) {}
+        let stamps = inputs.map { $0.bufferStartTime?.seconds ?? -.infinity }
+        try check(abs(stamps[0]) < 1e-8 && abs(stamps[1] - 0.01) < 1e-6 && abs(stamps[2] - 0.02) < 1e-6, "continuous timestamps across format and mute changes")
+        let (queue, limited) = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let overflow = try SpeechInput(format: format, continuation: limited)
+        overflow.send(block); overflow.send(block); overflow.send(block); overflow.finish()
+        var remaining = 0
+        for await _ in queue { remaining += 1 }
+        try check(remaining == 1 && overflow.dropCount == 2, "bounded PCM queue reports dropped frames")
+        print("7 native PCM pipeline checks passed (synthetic data, no microphone).")
+    }
+
+    static func ocrTests() async throws {
+        let path = URL(fileURLWithPath: CommandLine.arguments.last!)
+        guard path.pathExtension == "png" else { throw CoreError.message("Specify PNG fixture path") }
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(data: nil, width: 1000, height: 200, bitsPerComponent: 8,
+                                  bytesPerRow: 0, space: colorSpace,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            throw CoreError.message("Unable to create synthetic OCR bitmap")
+        }
+        ctx.setFillColor(CGColor(gray: 1, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: 1000, height: 200))
+        let font = CTFontCreateWithName("Helvetica" as CFString, 54, nil)
+        let attributed = NSAttributedString(string: "Measure the voltage", attributes: [
+            NSAttributedString.Key(kCTFontAttributeName as String): font,
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: 0, alpha: 1)
+        ])
+        ctx.textPosition = CGPoint(x: 45, y: 75)
+        CTLineDraw(CTLineCreateWithAttributedString(attributed), ctx)
+        guard let image = ctx.makeImage(), let dest = CGImageDestinationCreateWithURL(path as CFURL, UTType.png.identifier as CFString, 1, nil) else {
+            throw CoreError.message("Unable to serialize fixture")
+        }
+        CGImageDestinationAddImage(dest, image, nil)
+        guard CGImageDestinationFinalize(dest) else { throw CoreError.message("Unable to write fixture") }
+        defer { try? FileManager.default.removeItem(at: path) }
+        print("Fixture generated; running real Vision OCR")
+        let output: String
+        do { output = try await TextCapture.recognizeImage(at: path) }
+        catch {
+            print("Vision file-handler failed: \(String(reflecting: error)), trying diagnostic CGImage handler")
+            for (label, level, languages, cpuOnly) in [
+                ("accurate bilingual", VNRequestTextRecognitionLevel.accurate, ["en-US", "zh-Hans"], false),
+                ("fast English", .fast, ["en-US"], false),
+                ("accurate bilingual CPU only", .accurate, ["en-US", "zh-Hans"], true)
+            ] {
+                do {
+                    let r = VNRecognizeTextRequest()
+                    r.recognitionLevel = level
+                    r.recognitionLanguages = languages
+                    r.usesLanguageCorrection = false
+                    if cpuOnly { r.usesCPUOnly = true }
+                    let supported = try r.supportedRecognitionLanguages()
+                    print("Vision diagnostic [\(label)] languages: \(supported.count)")
+                    try VNImageRequestHandler(cgImage: image).perform([r])
+                    let alternate = (r.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
+                    print("Vision diagnostic [\(label)] output: \(alternate)")
+                } catch { print("Vision diagnostic [\(label)] failed: \(String(reflecting: error))") }
+            }
+            throw error
+        }
+        try check(output.lowercased().contains("measure the voltage"), "Vision OCR recognized synthetic printed English")
+        print("OCR result: \(output)")
+    }
+}

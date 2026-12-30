@@ -1,0 +1,383 @@
+import Foundation
+import AVFoundation
+import CoreMedia
+import ScreenCaptureKit
+import Speech
+import Combine
+
+// SystemCapture's ScreenCaptureKit configuration and PCM extraction adapted from
+// Audicap, Copyright (c) 2026 ShinoKana, MIT (ThirdPartyLicenses/audicap.txt).
+// Upstream AudicapApp.swift blob 548d96481afc13ccd77b6de2955c50cb8ff8b483.
+// Adaptations: explicit async lifetime, no recording, no background reconnect.
+final class SystemCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.personal.translator.capture")
+    private let onBuffer: (AVAudioPCMBuffer) -> Void
+    private let onError: (String) -> Void
+    private var stream: SCStream?
+    init(onBuffer: @escaping (AVAudioPCMBuffer) -> Void, onError: @escaping (String) -> Void) {
+        self.onBuffer = onBuffer; self.onError = onError
+    }
+    @MainActor func start(bundleID: String) async throws {
+        let content = try await SCShareableContent.current
+        try Task.checkCancellation()
+        guard let display = content.displays.first else { throw CoreError.message("找不到显示器") }
+        let config = SCStreamConfiguration()
+        config.capturesAudio = true; config.sampleRate = 16000; config.channelCount = 1
+        config.excludesCurrentProcessAudio = true
+        config.width = 64; config.height = 64
+        config.minimumFrameInterval = CMTime(value: 1, timescale: 2)
+        let filter: SCContentFilter
+        if bundleID.isEmpty {
+            filter = SCContentFilter(display: display, excludingWindows: [])
+        } else {
+            let chosen = content.applications.filter { $0.bundleIdentifier == bundleID }
+            guard !chosen.isEmpty else { throw CoreError.message("选定应用已退出，请刷新音频来源") }
+            filter = SCContentFilter(display: display, including: chosen, exceptingWindows: [])
+        }
+        let s = SCStream(filter: filter, configuration: config, delegate: self)
+        try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
+        stream = s
+        try await s.startCapture()
+        if Task.isCancelled { try? await s.stopCapture(); stream = nil; throw CancellationError() }
+    }
+    @MainActor func stop() async { let s = stream; stream = nil; try? await s?.stopCapture() }
+    func stream(_ stream: SCStream, didStopWithError error: Error) { onError("系统音频中断：\(error.localizedDescription)") }
+    func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .audio, CMSampleBufferDataIsReady(sb),
+              let fd = CMSampleBufferGetFormatDescription(sb),
+              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fd),
+              let fmt = AVAudioFormat(streamDescription: asbd) else { return }
+        let n = CMSampleBufferGetNumSamples(sb)
+        guard n > 0, n <= Int(Int32.max),
+              let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(n)) else { return }
+        buf.frameLength = AVAudioFrameCount(n)
+        guard CMSampleBufferCopyPCMDataIntoAudioBufferList(sb, at: 0, frameCount: Int32(n),
+                 into: buf.mutableAudioBufferList) == noErr else { return }
+        onBuffer(buf)
+    }
+}
+
+@MainActor final class MicCapture {
+    private let engine = AVAudioEngine()
+    private var tapped = false
+    private var configurationObserver: NSObjectProtocol?
+    func start(useVoiceProcessing: Bool, onBuffer: @escaping (AVAudioPCMBuffer) -> Void, onError: @escaping (String) -> Void) async throws {
+        guard await AVCaptureDevice.requestAccess(for: .audio) else { throw CoreError.message("请授权麦克风") }
+        try Task.checkCancellation()
+        let input = engine.inputNode
+        if useVoiceProcessing {
+            do { try input.setVoiceProcessingEnabled(true) }
+            catch { throw CoreError.message("Apple Voice Processing 启用失败：\(error.localizedDescription)") }
+        }
+        let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else { throw CoreError.message("麦克风输入格式无效") }
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in onBuffer(buffer) }
+        tapped = true
+        do { try engine.start() } catch { stop(); throw error }
+        configurationObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { _ in
+            onError("麦克风配置变化，请重新开始采集。")
+        }
+    }
+    func stop() {
+        if let configurationObserver { NotificationCenter.default.removeObserver(configurationObserver); self.configurationObserver = nil }
+        if tapped { engine.inputNode.removeTap(onBus: 0); tapped = false }
+        engine.stop()
+    }
+}
+
+// Derived conversion pattern from Audicap Recognizer.swift, MIT, blob
+// c95bfd3a7168d20abfe6f411400dc3c0b3217b82. Each instance is one fixed language;
+// conversion state is locked, lifetime is explicit, no automatic language release.
+final class SpeechInput: @unchecked Sendable {
+    private let format: AVAudioFormat
+    private let continuation: AsyncStream<AnalyzerInput>.Continuation
+    private let lock = NSLock()
+    private var converter: AVAudioConverter?
+    private var sourceFormat: AVAudioFormat?
+    private var position = CMTime.zero
+    private var stopped = false
+    private var muted = false
+    private var dropped = 0
+    init(format: AVAudioFormat, continuation: AsyncStream<AnalyzerInput>.Continuation) throws {
+        // The current macOS 27 runtime traps when an unsupported Float32 PCM
+        // format is passed directly to AnalyzerInput. Keep the supported speech
+        // feed conservative; input devices themselves may still provide Float32.
+        guard format.commonFormat == .pcmFormatInt16, format.channelCount == 1,
+              format.sampleRate.isFinite, format.sampleRate > 0 else {
+            throw CoreError.message("语音分析器需要兼容的 Int16 单声道音频格式")
+        }
+        self.format = format; self.continuation = continuation
+    }
+    func send(_ buffer: AVAudioPCMBuffer) {
+        lock.lock(); defer { lock.unlock() }
+        guard !stopped, buffer.frameLength > 0, buffer.format.sampleRate > 0 else { return }
+        let output: AVAudioPCMBuffer
+        if buffer.format == format {
+            guard let copy = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: buffer.frameLength) else { return }
+            copy.frameLength = buffer.frameLength
+            let src = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
+            let dst = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
+            for index in 0..<min(src.count, dst.count) {
+                if let a = src[index].mData, let b = dst[index].mData {
+                    memcpy(b, a, Int(min(src[index].mDataByteSize, dst[index].mDataByteSize)))
+                }
+            }
+            output = copy
+        } else {
+            if converter == nil || sourceFormat != buffer.format {
+                converter = AVAudioConverter(from: buffer.format, to: format); sourceFormat = buffer.format
+            }
+            guard let converter,
+                  let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(ceil(Double(buffer.frameLength) * format.sampleRate / buffer.format.sampleRate)) + 256) else { return }
+            var sent = false; var error: NSError?
+            converter.convert(to: out, error: &error) { _, status in
+                if sent { status.pointee = .noDataNow; return nil }
+                sent = true; status.pointee = .haveData; return buffer
+            }
+            guard error == nil, out.frameLength > 0 else { return }
+            output = out
+        }
+        if muted {
+            let channels = UnsafeMutableAudioBufferListPointer(output.mutableAudioBufferList)
+            for ch in channels { if let data = ch.mData { memset(data, 0, Int(ch.mDataByteSize)) } }
+        }
+        let at = position
+        position = CMTimeAdd(position, CMTime(seconds: Double(output.frameLength) / format.sampleRate, preferredTimescale: 48000))
+        if case .dropped = continuation.yield(AnalyzerInput(buffer: output, bufferStartTime: at)) { dropped += 1 }
+    }
+    func setMuted(_ value: Bool) { lock.lock(); muted = value; lock.unlock() }
+    func finish() { lock.lock(); stopped = true; continuation.finish(); lock.unlock() }
+    var dropCount: Int { lock.lock(); defer { lock.unlock() }; return dropped }
+}
+
+@MainActor final class SpeechLane {
+    private var analyzer: SpeechAnalyzer?
+    private var input: SpeechInput?
+    private var results: Task<Void, Never>?
+    func prepare(direction: Direction, onResult: @escaping (String, Bool, Double) -> Void, onError: @escaping (String) -> Void) async throws -> SpeechInput {
+        guard SpeechTranscriber.isAvailable,
+              let loc = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: direction.sourceLocale))
+        else { throw CoreError.message("本机 SpeechAnalyzer 不支持 \(direction.sourceLocale)") }
+        let module = SpeechTranscriber(locale: loc, preset: .timeIndexedProgressiveTranscription)
+        if await AssetInventory.status(forModules: [module]) != .installed {
+            if let request = try await AssetInventory.assetInstallationRequest(supporting: [module]) {
+                try await request.downloadAndInstall()
+            }
+        }
+        try Task.checkCancellation()
+        guard let preferred = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [module]) else {
+            throw CoreError.message("语音分析格式不可用")
+        }
+        let format: AVAudioFormat
+        if preferred.commonFormat == .pcmFormatInt16, preferred.channelCount == 1 {
+            format = preferred
+        } else {
+            let compatible = await module.availableCompatibleAudioFormats
+            guard let safe = compatible.first(where: { $0.commonFormat == .pcmFormatInt16 && $0.channelCount == 1 && $0.sampleRate > 0 }) else {
+                throw CoreError.message("语音模块没有提供兼容的 Int16 单声道格式")
+            }
+            format = safe
+        }
+        let a = SpeechAnalyzer(modules: [module])
+        let (sequence, continuation) = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy: .bufferingNewest(512))
+        let feeder = try SpeechInput(format: format, continuation: continuation)
+        input = feeder; analyzer = a
+        results = Task { @MainActor in
+            do {
+                for try await r in module.results {
+                    try Task.checkCancellation()
+                    onResult(String(r.text.characters), r.isFinal, CMTimeRangeGetEnd(r.range).seconds)
+                }
+            } catch is CancellationError {} catch { if !Task.isCancelled { onError(error.localizedDescription) } }
+        }
+        do {
+            try await a.prepareToAnalyze(in: format)
+            try Task.checkCancellation()
+            try await a.start(inputSequence: sequence)
+            try Task.checkCancellation()
+        } catch { await stop(); throw error }
+        return feeder
+    }
+    func stop() async {
+        input?.finish(); results?.cancel(); results = nil
+        let a = analyzer; analyzer = nil; input = nil
+        await a?.cancelAndFinishNow()
+    }
+    var dropped: Int { input?.dropCount ?? 0 }
+}
+
+struct CaptureApp: Identifiable, Hashable {
+    let id: String
+    let name: String
+}
+enum AudioMode: String, CaseIterable {
+    case system = "系统音频 · 英译中"
+    case microphone = "麦克风 · 中译英"
+    case dual = "双向字幕"
+}
+struct Caption: Identifiable {
+    let id = UUID()
+    var source: String
+    var translated = ""
+    var provider = ""
+    var direction: Direction
+}
+private final class PlaybackDelegate: NSObject, AVSpeechSynthesizerDelegate {
+    let ended: () -> Void
+    init(ended: @escaping () -> Void) { self.ended = ended }
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) { ended() }
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) { ended() }
+}
+@MainActor final class AudioController: ObservableObject {
+    @Published var mode: AudioMode = .system
+    @Published var voiceProcessing = true
+    @Published var speakSystemTranslations = false
+    @Published var selectedApp = ""
+    @Published private(set) var availableApps: [CaptureApp] = []
+    @Published private(set) var refreshingApps = false
+    @Published private(set) var running = false
+    @Published private(set) var preparing = false
+    @Published private(set) var stopping = false
+    @Published private(set) var status = "未采集"
+    @Published private(set) var systemDraft = ""
+    @Published private(set) var micDraft = ""
+    @Published private(set) var lines: [Caption] = []
+    private var system: SystemCapture?
+    private var mic: MicCapture?
+    private var systemLane: SpeechLane?
+    private var micLane: SpeechLane?
+    private var startTask: Task<Void, Never>?
+    private var work: Task<Void, Never>?
+    private var pending: [UUID] = []
+    private var systemGate = FinalSegmentGate()
+    private var micGate = FinalSegmentGate()
+    private let engine: Engine
+    private let voice = AVSpeechSynthesizer()
+    private var voiceDelegate: PlaybackDelegate?
+    private var systemFeed: SpeechInput?
+    private var generation = UUID()
+    init(engine: Engine) {
+        self.engine = engine
+        let delegate = PlaybackDelegate { [weak self] in
+            Task { @MainActor in self?.systemFeed?.setMuted(false) }
+        }
+        voiceDelegate = delegate; voice.delegate = delegate
+    }
+    func refreshApps() {
+        guard !running, !preparing, !stopping, !refreshingApps else { return }
+        refreshingApps = true
+        Task { @MainActor in
+            defer { refreshingApps = false }
+            do {
+                let content = try await SCShareableContent.current
+                var seen = Set<String>()
+                availableApps = content.applications.compactMap { a in
+                    guard !a.bundleIdentifier.isEmpty, a.bundleIdentifier != Bundle.main.bundleIdentifier,
+                          seen.insert(a.bundleIdentifier).inserted else { return nil }
+                    return CaptureApp(id: a.bundleIdentifier, name: a.applicationName)
+                }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+                if !availableApps.contains(where: { $0.id == selectedApp }) { selectedApp = "" }
+                status = "可选择应用音频"
+            } catch { status = "获取音频来源失败：\(error.localizedDescription)" }
+        }
+    }
+    func start() {
+        guard !running, !preparing, !stopping else { return }
+        generation = UUID(); let gen = generation
+        let chosen = mode, aec = voiceProcessing, bundleID = selectedApp
+        preparing = true; status = "准备本地语言模型（首次可能下载）"
+        lines = []; pending = []; systemDraft = ""; micDraft = ""
+        systemGate = FinalSegmentGate(); micGate = FinalSegmentGate()
+        startTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                if chosen != .microphone {
+                    let lane = SpeechLane(); self.systemLane = lane
+                    let feed = try await lane.prepare(direction: .enToZh, onResult: { [weak self] s, f, end in self?.receive(s, f, end, direction: .enToZh, gen: gen) }, onError: { [weak self] e in self?.fail(e, gen: gen) })
+                    try Task.checkCancellation()
+                    self.systemFeed = feed
+                    let capture = SystemCapture(onBuffer: { feed.send($0) }, onError: { [weak self] e in Task { @MainActor in self?.fail(e, gen: gen) } })
+                    self.system = capture; try await capture.start(bundleID: bundleID)
+                }
+                if chosen != .system {
+                    let lane = SpeechLane(); self.micLane = lane
+                    let feed = try await lane.prepare(direction: .zhToEn, onResult: { [weak self] s, f, end in self?.receive(s, f, end, direction: .zhToEn, gen: gen) }, onError: { [weak self] e in self?.fail(e, gen: gen) })
+                    try Task.checkCancellation()
+                    let capture = MicCapture(); self.mic = capture
+                    try await capture.start(useVoiceProcessing: aec, onBuffer: { feed.send($0) }, onError: { [weak self] message in Task { @MainActor in self?.fail(message, gen: gen) } })
+                }
+                try Task.checkCancellation()
+                guard self.generation == gen else { return }
+                self.preparing = false; self.running = true; self.status = "本地识别中 · 仅定稿翻译"
+            } catch {
+                if self.generation == gen { self.stop(message: "启动失败：\(error.localizedDescription)") }
+            }
+        }
+    }
+    private func fail(_ message: String, gen: UUID) { if gen == generation { stop(message: message) } }
+    func stop(message: String = "已停止") {
+        guard !stopping else { return }
+        generation = UUID(); running = false; preparing = false; stopping = true
+        voice.stopSpeaking(at: .immediate)
+        startTask?.cancel(); work?.cancel(); work = nil; pending = []
+        let startup = startTask; startTask = nil
+        systemDraft = ""; micDraft = ""; status = message
+        for i in lines.indices where lines[i].translated.isEmpty { lines[i].translated = "（已停止翻译）" }
+        // Stop already-active capture immediately, even if startup is currently
+        // waiting for the other lane's language download or permission dialog.
+        mic?.stop()
+        systemFeed?.finish()
+        Task { @MainActor in
+            await system?.stop()
+            await startup?.value
+            let losses = (systemLane?.dropped ?? 0) + (micLane?.dropped ?? 0)
+            // Defensive second stop for any capture objects created before cancellation.
+            mic?.stop(); await system?.stop(); await systemLane?.stop(); await micLane?.stop()
+            mic = nil; system = nil; systemLane = nil; micLane = nil; systemFeed = nil
+            if losses > 0 { status += " · 丢失 \(losses) 个音频块" }
+            stopping = false
+        }
+    }
+    private func receive(_ text: String, _ final: Bool, _ end: Double, direction: Direction, gen: UUID) {
+        guard gen == generation else { return }
+        if direction == .enToZh { systemDraft = final ? "" : text }
+        else { micDraft = final ? "" : text }
+        guard direction == .enToZh ? systemGate.accept(text: text, final: final, end: end) : micGate.accept(text: text, final: final, end: end) else { return }
+        let line = Caption(source: text, direction: direction)
+        lines.append(line)
+        if lines.count > 100 { lines.removeFirst(lines.count - 100) }
+        if pending.count >= 30 {
+            if let i = lines.firstIndex(where: { $0.id == line.id }) { lines[i].translated = "（翻译队列已满，保留原文）" }
+            return
+        }
+        pending.append(line.id)
+        guard work == nil else { return }
+        work = Task { @MainActor in
+            while !Task.isCancelled, gen == generation, !pending.isEmpty {
+                let id = pending.removeFirst()
+                guard let line = lines.first(where: { $0.id == id }) else { continue }
+                do {
+                    let result = try await engine.translate(line.source, direction: line.direction)
+                    guard gen == generation, !Task.isCancelled else { break }
+                    if let index = lines.firstIndex(where: { $0.id == id }) { lines[index].translated = result.text; lines[index].provider = result.provider }
+                    // Only one-way system playback while the microphone is inactive.
+                    // The same-process digital stream is excluded by ScreenCaptureKit.
+                    // Skip if the voice is busy rather than building unbounded delayed playback.
+                    if running, mode == .system, speakSystemTranslations, !voice.isSpeaking {
+                        let utterance = AVSpeechUtterance(string: result.text)
+                        utterance.voice = AVSpeechSynthesisVoice(language: line.direction.targetLocale)
+                        // Some system synthesizers may render in a helper process.
+                        // Mute captured frames during playback rather than trusting process
+                        // exclusion alone. This sacrifices overlapping source speech.
+                        systemFeed?.setMuted(true)
+                        voice.speak(utterance)
+                    }
+                } catch {
+                    guard gen == generation, !Task.isCancelled else { break }
+                    if let index = lines.firstIndex(where: { $0.id == id }) { lines[index].translated = "（\(error.localizedDescription)）" }
+                }
+            }
+            if gen == generation { work = nil }
+        }
+    }
+}

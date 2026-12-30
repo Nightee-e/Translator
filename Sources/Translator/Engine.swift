@@ -1,0 +1,166 @@
+import Foundation
+import Security
+import Translation
+import Combine
+
+enum Keychain {
+    private static var base: [String: Any] { [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: "com.personal.translator.qwen",
+        kSecAttrAccount as String: "api-key"
+    ] }
+    static func read() -> String {
+        var query = base
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data else { return "" }
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+    static func save(_ key: String) throws {
+        if key.isEmpty {
+            let status = SecItemDelete(base as CFDictionary)
+            guard status == errSecSuccess || status == errSecItemNotFound else { throw CoreError.message("Keychain 删除失败：\(status)") }
+            return
+        }
+        let data = Data(key.utf8)
+        let status = SecItemUpdate(base as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if status == errSecItemNotFound {
+            var item = base; item[kSecValueData as String] = data
+            let added = SecItemAdd(item as CFDictionary, nil)
+            guard added == errSecSuccess else { throw CoreError.message("Keychain 写入失败：\(added)") }
+        } else if status != errSecSuccess { throw CoreError.message("Keychain 更新失败：\(status)") }
+    }
+}
+struct TranslationResult: Sendable {
+    let text: String
+    let provider: String
+}
+final class NoRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+// Accept in-memory substitutes for preferences, credentials, and transport in
+// integration tests. Production remains UserDefaults, Keychain and ephemeral HTTPS.
+protocol TranslationPreferences: AnyObject {
+    func string(forKey key: String) -> String?
+    func bool(forKey key: String) -> Bool
+    func object(forKey key: String) -> Any?
+    func data(forKey key: String) -> Data?
+    func set(_ value: Any?, forKey key: String)
+}
+extension UserDefaults: TranslationPreferences {}
+
+@MainActor final class Engine: ObservableObject {
+    @Published var endpoint: String { didSet { defaults.set(endpoint, forKey: "endpoint") } }
+    @Published var cloudEnabled: Bool { didSet { defaults.set(cloudEnabled, forKey: "cloud") } }
+    @Published var dailyLimit: Double { didSet { defaults.set(dailyLimit, forKey: "limit") } }
+    @Published var inputRate: Double { didSet { defaults.set(inputRate, forKey: "inputRate") } }
+    @Published var outputRate: Double { didSet { defaults.set(outputRate, forKey: "outputRate") } }
+    @Published var terms: String { didSet { defaults.set(terms, forKey: "terms") } }
+    @Published private(set) var usage: Usage
+    @Published private(set) var hasKey = false
+    @Published var keyDraft = ""
+    @Published var settingsFeedback = ""
+    @Published var downloadConfig: TranslationSession.Configuration?
+    private let defaults: TranslationPreferences
+    private let readCredential: () -> String
+    private let writeCredential: (String) throws -> Void
+    private let transport: (URLRequest) async throws -> (Data, URLResponse)
+    private let offline: (String, Direction) async throws -> String
+    private var ledger: Ledger
+    private var cache = BoundedCache<CacheKey, TranslationResult>(capacity: 128)
+    convenience init() {
+        let session = URLSession(configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
+        self.init(defaults: UserDefaults.standard, readCredential: Keychain.read,
+                  writeCredential: Keychain.save,
+                  transport: { try await session.data(for: $0) },
+                  offline: Self.appleTranslate)
+    }
+    init(defaults: TranslationPreferences, readCredential: @escaping () -> String,
+         writeCredential: @escaping (String) throws -> Void,
+         transport: @escaping (URLRequest) async throws -> (Data, URLResponse),
+         offline: @escaping (String, Direction) async throws -> String) {
+        self.defaults = defaults; self.readCredential = readCredential
+        self.writeCredential = writeCredential; self.transport = transport; self.offline = offline
+        endpoint = defaults.string(forKey: "endpoint") ?? "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+        cloudEnabled = defaults.bool(forKey: "cloud")
+        dailyLimit = defaults.object(forKey: "limit") as? Double ?? 1
+        inputRate = defaults.object(forKey: "inputRate") as? Double ?? 0.7
+        outputRate = defaults.object(forKey: "outputRate") as? Double ?? 1.95
+        terms = defaults.string(forKey: "terms") ?? "working electrode=工作电极\nreference electrode=参比电极\ncounter electrode=对电极\nimpedance=阻抗"
+        var l = defaults.data(forKey: "usage").flatMap { try? JSONDecoder().decode(Ledger.self, from: $0) } ?? Ledger(day: Ledger.dayKey())
+        l.roll(); ledger = l; usage = l.usage
+        hasKey = !readCredential().isEmpty
+    }
+    func saveKey(_ value: String) throws { try writeCredential(value); hasKey = !value.isEmpty }
+    private func persist() {
+        usage = ledger.usage
+        if let d = try? JSONEncoder().encode(ledger) { defaults.set(d, forKey: "usage") }
+    }
+    func refreshDay() { ledger.roll(); persist() }
+    func translate(_ raw: String, direction: Direction) async throws -> TranslationResult {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.utf8.count <= 24_000 else { throw CoreError.message("请输入非空文本（每段最多 24 KB）。") }
+        try Task.checkCancellation()
+        refreshDay()
+        let glossary = parseTerms(terms, direction: direction)
+        let key = CacheKey(text: text, direction: direction, provider: "qwen-mt-flash|" + endpoint, terms: glossary)
+        let offlineKey = CacheKey(text: text, direction: direction, provider: "apple", terms: [])
+        var reason = "离线模式"
+        if cloudEnabled && hasKey {
+            if let cached = cache.get(key) { return TranslationResult(text: cached.text, provider: "Qwen · 缓存") }
+            do {
+                let result = try await cloud(text, direction: direction, glossary: glossary)
+                cache.set(key, result); return result
+            } catch is CancellationError { throw CancellationError() }
+            catch { try Task.checkCancellation(); reason = error.localizedDescription }
+        } else if cloudEnabled { reason = "尚未保存 API Key" }
+        try Task.checkCancellation()
+        if let cached = cache.get(offlineKey) { return TranslationResult(text: cached.text, provider: "Apple 离线 · 缓存（\(reason)）") }
+        do {
+            let translated = try await offline(text, direction)
+            try Task.checkCancellation()
+            let result = TranslationResult(text: translated, provider: "Apple 离线（\(reason)）")
+            cache.set(offlineKey, result); return result
+        } catch { try Task.checkCancellation(); throw CoreError.message("\(reason)；本地翻译不可用：\(error.localizedDescription)") }
+    }
+    static func appleTranslate(_ text: String, _ direction: Direction) async throws -> String {
+        let source = Locale.Language(identifier: direction.sourceLocale)
+        let target = Locale.Language(identifier: direction.targetLocale)
+        guard await LanguageAvailability().status(from: source, to: target) == .installed else {
+            throw CoreError.message("请在设置中下载中英离线语言包。")
+        }
+        let local = TranslationSession(installedSource: source, target: target)
+        return try await local.translate(text).targetText
+    }
+    private func cloud(_ text: String, direction: Direction, glossary: [Term]) async throws -> TranslationResult {
+        let url = try QwenRequest.endpoint(endpoint)
+        let secret = readCredential()
+        guard !secret.isEmpty else { throw CoreError.message("Keychain 中没有 API Key") }
+        let rates = Rates(input: inputRate, output: outputRate)
+        guard inputRate.isFinite, outputRate.isFinite, inputRate > 0, outputRate > 0 else { throw CoreError.message("费用单价无效") }
+        let maxTokens = min(8192, max(128, text.utf8.count * 2))
+        let body = try QwenRequest.body(text: text, direction: direction, terms: glossary, maxTokens: maxTokens)
+        let reserved = rates.cost(input: body.count + 128, output: maxTokens)
+        guard ledger.reserve(reserved, limit: dailyLimit) else { throw CoreError.message("达到每日估算预算") }
+        let dispatchDay = ledger.day; persist()
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"; request.timeoutInterval = 25; request.httpBody = body
+        request.setValue("Bearer " + secret, forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let (data, response) = try await transport(request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw CoreError.message("百炼请求失败（HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)）")
+        }
+        let decoded = try JSONDecoder().decode(QwenRequest.Response.self, from: data)
+        if ledger.day == dispatchDay, let u = decoded.usage {
+            ledger.settle(reserved, input: u.prompt_tokens, output: u.completion_tokens, rates: rates); persist()
+        }
+        guard let value = decoded.choices.first?.message.content, !value.isEmpty else { throw CoreError.message("API 返回空译文") }
+        try Task.checkCancellation()
+        return TranslationResult(text: value, provider: "Qwen-MT-Flash")
+    }
+}
