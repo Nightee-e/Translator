@@ -3,12 +3,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p .build/ModuleCache
 xcrun swiftc -swift-version 5 -target arm64-apple-macos26.0 -module-cache-path "$PWD/.build/ModuleCache" -parse-as-library \
-    Sources/Translator/{Core,Engine,Audio,TextCapture,BrowserBridge,Diagnostics,Model}.swift Tests/{Fixtures,IntegrationTests}.swift -o .build/integration-tests
+    Sources/Translator/{Core,Terminology,Engine,Audio,TextCapture,BrowserBridge,Diagnostics,Model}.swift Tests/{Fixtures,IntegrationTests,TerminologyChecks}.swift -o .build/integration-tests
 # Individually bounded to separate service unavailability from a genuine assertion failure.
 python3 - <<'PY'
 import subprocess,sys
 failed=False
-for mode, extra, timeout in [("--engine",[],20),("--model",[],20),("--pcm",[],20),("--bridge",[],25),("--ocr",[".build/ocr-fixture.png"],30)]:
+for mode, extra, timeout in [("--engine",[],20),("--terms",[],25),("--model",[],20),("--pcm",[],20),("--bridge",[],25),("--ocr",[".build/ocr-fixture.png"],30)]:
     print("\n== Integration test",mode,"==",flush=True)
     try:
         r=subprocess.run([".build/integration-tests",mode,*extra],timeout=timeout)

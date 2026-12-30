@@ -98,7 +98,12 @@ final class SpeechInput: @unchecked Sendable {
     private var stopped = false
     private var muted = false
     private var dropped = 0
-    init(format: AVAudioFormat, continuation: AsyncStream<AnalyzerInput>.Continuation) throws {
+    private var pause: SpeechPause
+    private let onPause: ((CMTime) -> Void)?
+    init(format: AVAudioFormat, continuation: AsyncStream<AnalyzerInput>.Continuation,
+         pauseSeconds: Double = 0.75, onPause: ((CMTime) -> Void)? = nil) throws {
+        self.pause = SpeechPause(threshold: pauseSeconds)
+        self.onPause = onPause
         // The current macOS 27 runtime traps when an unsupported Float32 PCM
         // format is passed directly to AnalyzerInput. Keep the supported speech
         // feed conservative; input devices themselves may still provide Float32.
@@ -144,23 +149,114 @@ final class SpeechInput: @unchecked Sendable {
         let at = position
         position = CMTimeAdd(position, CMTime(seconds: Double(output.frameLength) / format.sampleRate, preferredTimescale: 48000))
         if case .dropped = continuation.yield(AnalyzerInput(buffer: output, bufferStartTime: at)) { dropped += 1 }
+        if let onPause, !muted, let samples = output.int16ChannelData?[0] {
+            let range = UnsafeBufferPointer(start: samples, count: Int(output.frameLength))
+            let active = range.contains { $0 > 64 || $0 < -64 }
+            if pause.observe(active: active, seconds: Double(range.count) / format.sampleRate) {
+                // Leave the freshest frames in the analyzer for the next phrase.
+                onPause(CMTimeSubtract(position, CMTime(value: 12, timescale: 100)))
+            }
+        }
     }
     func setMuted(_ value: Bool) { lock.lock(); muted = value; lock.unlock() }
     func finish() { lock.lock(); stopped = true; continuation.finish(); lock.unlock() }
     var dropCount: Int { lock.lock(); defer { lock.unlock() }; return dropped }
 }
 
+// Request a final result only after sustained low-level audio. In noisy
+// conditions rely on the recognizer's natural endpoints. Never submit drafts.
+struct SpeechPause {
+    let threshold: Double
+    init(threshold: Double) { self.threshold = threshold }
+    private var voice = 0.0
+    private var quiet = 0.0
+    mutating func observe(active: Bool, seconds: Double) -> Bool {
+        if active {
+            voice += seconds
+            quiet = 0
+            return false
+        }
+        quiet += seconds
+        guard quiet >= threshold else { return false }
+        let shouldFinalize = voice >= 0.15
+        voice = 0
+        return shouldFinalize
+    }
+}
+
+// Use the on-device English dictation module when its assets are installed.
+// Keep the progressive transcriber for Mandarin and as a fallback for English.
+enum LocalRecognizer {
+    case speech(SpeechTranscriber)
+    case dictation(DictationTranscriber)
+
+    static func select(_ direction: Direction) async -> LocalRecognizer? {
+        let locale = Locale(identifier: direction.sourceLocale)
+        if direction == .enToZh,
+           let equivalent = await DictationTranscriber.supportedLocale(equivalentTo: locale),
+           await DictationTranscriber.installedLocales.contains(equivalent) {
+            return .dictation(DictationTranscriber(locale: equivalent, contentHints: [],
+                transcriptionOptions: [.punctuation], reportingOptions: [.volatileResults, .frequentFinalization],
+                attributeOptions: [.audioTimeRange]))
+        }
+        guard SpeechTranscriber.isAvailable,
+              let equivalent = await SpeechTranscriber.supportedLocale(equivalentTo: locale) else { return nil }
+        return .speech(SpeechTranscriber(locale: equivalent, preset: .timeIndexedProgressiveTranscription))
+    }
+
+    var module: any SpeechModule {
+        switch self {
+        case .speech(let value): return value
+        case .dictation(let value): return value
+        }
+    }
+
+    var name: String {
+        switch self {
+        case .speech: return "SpeechTranscriber"
+        case .dictation: return "DictationTranscriber"
+        }
+    }
+
+    @MainActor func listen(_ send: (String, Bool, CMTimeRange) -> Void) async throws {
+        switch self {
+        case .speech(let value):
+            for try await item in value.results {
+                try Task.checkCancellation()
+                send(String(item.text.characters), item.isFinal, item.range)
+            }
+        case .dictation(let value):
+            for try await item in value.results {
+                try Task.checkCancellation()
+                send(String(item.text.characters), item.isFinal, item.range)
+            }
+        }
+    }
+}
+
 @MainActor final class SpeechLane {
+    static func cleanFinal(_ raw: String) -> String {
+        guard raw.rangeOfCharacter(from: .alphanumerics) != nil else { return "" }
+        // Strip orphan punctuation from a previous utterance, never a
+        // leading decimal point, negative sign, unit, or opening quotation.
+        return raw.replacingOccurrences(of: #"^[\s.,，。…!?！？、]+(?=\p{L})"#, with: "", options: .regularExpression)
+    }
+
+    private(set) var recognizerName = ""
+    private var pendingDraft = false
     private var analyzer: SpeechAnalyzer?
     private var input: SpeechInput?
     private var results: Task<Void, Never>?
-    func prepare(direction: Direction, onResult: @escaping (String, Bool, Double) -> Void, onError: @escaping (String) -> Void) async throws -> SpeechInput {
-        guard SpeechTranscriber.isAvailable,
-              let loc = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: direction.sourceLocale))
-        else { throw CoreError.message("本机 SpeechAnalyzer 不支持 \(direction.sourceLocale)") }
-        let module = SpeechTranscriber(locale: loc, preset: .timeIndexedProgressiveTranscription)
+    func prepare(direction: Direction, hints: [String] = [], allowDownload: Bool = true,
+                 onResult: @escaping (String, Bool, Double) -> Void, onError: @escaping (String) -> Void) async throws -> SpeechInput {
+        guard let recognizer = await LocalRecognizer.select(direction) else {
+            throw CoreError.message("本机 SpeechAnalyzer 不支持 \(direction.sourceLocale)")
+        }
+        let module = recognizer.module
+        recognizerName = recognizer.name
         if await AssetInventory.status(forModules: [module]) != .installed {
             if let request = try await AssetInventory.assetInstallationRequest(supporting: [module]) {
+                guard allowDownload else { throw CoreError.message("离线评测需要已安装的本机语音资源") }
                 try await request.downloadAndInstall()
             }
         }
@@ -180,17 +276,36 @@ final class SpeechInput: @unchecked Sendable {
         }
         let a = SpeechAnalyzer(modules: [module])
         let (sequence, continuation) = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy: .bufferingNewest(512))
-        let feeder = try SpeechInput(format: format, continuation: continuation)
+        // English needs a longer trailing silence to avoid a punctuation-only
+        // final. Bound both lanes so unrelated phrases are not merged.
+        let feeder = try SpeechInput(format: format, continuation: continuation,
+                                     pauseSeconds: direction == .enToZh ? 1.1 : 0.75) { [weak self, weak a] boundary in
+            Task { @MainActor in
+                guard let self, let a, self.analyzer === a, self.pendingDraft else { return }
+                try? await a.finalize(through: boundary)
+            }
+        }
         input = feeder; analyzer = a
-        results = Task { @MainActor in
+        results = Task { @MainActor [weak self] in
             do {
-                for try await r in module.results {
-                    try Task.checkCancellation()
-                    onResult(String(r.text.characters), r.isFinal, CMTimeRangeGetEnd(r.range).seconds)
+                try await recognizer.listen { raw, final, range in
+                    guard let self else { return }
+                    let text = final ? Self.cleanFinal(raw) : raw
+                    if final { self.pendingDraft = false }
+                    else if raw.rangeOfCharacter(from: .alphanumerics) != nil { self.pendingDraft = true }
+                    onResult(text, final, CMTimeRangeGetEnd(range).seconds)
                 }
             } catch is CancellationError {} catch { if !Task.isCancelled { onError(error.localizedDescription) } }
         }
         do {
+            if !hints.isEmpty {
+                let context = AnalysisContext()
+                context.contextualStrings = [.general: hints]
+                // Context support varies by speech module. Keep unhinted
+                // transcription available if this system rejects the hints.
+                try? await a.setContext(context)
+                try Task.checkCancellation()
+            }
             try await a.prepareToAnalyze(in: format)
             try Task.checkCancellation()
             try await a.start(inputSequence: sequence)
@@ -199,6 +314,7 @@ final class SpeechInput: @unchecked Sendable {
         return feeder
     }
     func stop() async {
+        pendingDraft = false
         input?.finish(); results?.cancel(); results = nil
         let a = analyzer; analyzer = nil; input = nil
         await a?.cancelAndFinishNow()
@@ -293,7 +409,7 @@ private final class PlaybackDelegate: NSObject, AVSpeechSynthesizerDelegate {
             do {
                 if chosen != .microphone {
                     let lane = SpeechLane(); self.systemLane = lane
-                    let feed = try await lane.prepare(direction: .enToZh, onResult: { [weak self] s, f, end in self?.receive(s, f, end, direction: .enToZh, gen: gen) }, onError: { [weak self] e in self?.fail(e, gen: gen) })
+                    let feed = try await lane.prepare(direction: .enToZh, hints: self.engine.speechHints(for: .enToZh), onResult: self.captionSink(for: .enToZh), onError: { [weak self] e in self?.fail(e, gen: gen) })
                     try Task.checkCancellation()
                     self.systemFeed = feed
                     let capture = SystemCapture(onBuffer: { feed.send($0) }, onError: { [weak self] e in Task { @MainActor in self?.fail(e, gen: gen) } })
@@ -301,7 +417,7 @@ private final class PlaybackDelegate: NSObject, AVSpeechSynthesizerDelegate {
                 }
                 if chosen != .system {
                     let lane = SpeechLane(); self.micLane = lane
-                    let feed = try await lane.prepare(direction: .zhToEn, onResult: { [weak self] s, f, end in self?.receive(s, f, end, direction: .zhToEn, gen: gen) }, onError: { [weak self] e in self?.fail(e, gen: gen) })
+                    let feed = try await lane.prepare(direction: .zhToEn, hints: self.engine.speechHints(for: .zhToEn), onResult: self.captionSink(for: .zhToEn), onError: { [weak self] e in self?.fail(e, gen: gen) })
                     try Task.checkCancellation()
                     let capture = MicCapture(); self.mic = capture
                     try await capture.start(useVoiceProcessing: aec, onBuffer: { feed.send($0) }, onError: { [weak self] message in Task { @MainActor in self?.fail(message, gen: gen) } })
@@ -338,6 +454,14 @@ private final class PlaybackDelegate: NSObject, AVSpeechSynthesizerDelegate {
             stopping = false
         }
     }
+    // Bind a lane to the current capture generation. Also used by the
+    // silent fixture runner, which never starts a microphone or output device.
+    func captionSink(for direction: Direction) -> (String, Bool, Double) -> Void {
+        let gen = generation
+        return { [weak self] text, final, end in
+            self?.receive(text, final, end, direction: direction, gen: gen)
+        }
+    }
     private func receive(_ text: String, _ final: Bool, _ end: Double, direction: Direction, gen: UUID) {
         guard gen == generation else { return }
         if direction == .enToZh { systemDraft = final ? "" : text }
@@ -357,7 +481,7 @@ private final class PlaybackDelegate: NSObject, AVSpeechSynthesizerDelegate {
                 let id = pending.removeFirst()
                 guard let line = lines.first(where: { $0.id == id }) else { continue }
                 do {
-                    let result = try await engine.translate(line.source, direction: line.direction)
+                    let result = try await engine.translate(line.source, direction: line.direction, spoken: true)
                     guard gen == generation, !Task.isCancelled else { break }
                     if let index = lines.firstIndex(where: { $0.id == id }) { lines[index].translated = result.text; lines[index].provider = result.provider }
                     // Only one-way system playback while the microphone is inactive.

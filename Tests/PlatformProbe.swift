@@ -22,6 +22,8 @@ import Foundation
                 failed = true
             }
         }
+        do { print("PASS: \(try await LocalDiagnostics.professionalTerms())") }
+        catch { print("FAIL: \(error.localizedDescription)"); failed = true }
         if !arguments.contains("--translation-only") { await reportSpeechModels() }
         if failed { exit(1) }
     }

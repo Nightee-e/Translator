@@ -45,6 +45,21 @@ struct SettingsView: View {
                     Text(preparation.feedback).foregroundStyle(.secondary)
                 }
             }
+            Section("专业术语") {
+                Toggle(isOn: $engine.professional) {
+                    Text("离线专业翻译")
+                    Text("内置 \(Terminology.count) 组电化学、材料与软件术语。自定义译法优先。")
+                }
+                .toggleStyle(.switch)
+                DisclosureGroup("自定义术语") {
+                    Text("每行一组 英文=中文，双向匹配。开启云翻译后，匹配的自定义术语会随原文发送。")
+                        .font(.callout).foregroundStyle(.secondary)
+                    TextEditor(text: $engine.terms)
+                        .font(.system(.body, design: .monospaced))
+                        .accessibilityLabel("专业术语")
+                        .frame(height: 112)
+                }
+            }
             DiagnosticSection(diagnostic: diagnostics)
             Section("云翻译") {
                 Toggle(isOn: $engine.cloudEnabled) {
@@ -61,14 +76,6 @@ struct SettingsView: View {
                         Button("删除", role: .destructive) { saveKey("") }.disabled(!engine.hasKey)
                     }
                     if !engine.settingsFeedback.isEmpty { Text(engine.settingsFeedback).foregroundStyle(.secondary) }
-                }
-                DisclosureGroup("专业术语") {
-                    Text("每行填写一组英文和中文，用 = 分隔。仅用于云翻译。")
-                        .font(.callout).foregroundStyle(.secondary)
-                    TextEditor(text: $engine.terms)
-                        .font(.system(.body, design: .monospaced))
-                        .accessibilityLabel("专业术语")
-                        .frame(height: 112)
                 }
                 DisclosureGroup {
                     TextField("每日预算（元）", value: $engine.dailyLimit, format: .number)

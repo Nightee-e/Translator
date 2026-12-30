@@ -19,7 +19,8 @@ import UniformTypeIdentifiers
         Check(id: "辅助功能权限"), Check(id: "屏幕录制权限"),
         Check(id: "麦克风权限"), Check(id: "Apple 英 → 中"),
         Check(id: "Apple 中 → 英"), Check(id: "Vision OCR（合成图片）"),
-        Check(id: "英文语音模型"), Check(id: "中文语音模型")
+        Check(id: "英文语音模型"), Check(id: "中文语音模型"),
+        Check(id: "内置专业术语")
     ]
     private var workers = [Int: Task<Void, Never>]()
     private var timers = [Int: Task<Void, Never>]()
@@ -59,6 +60,7 @@ import UniformTypeIdentifiers
         }
         start(6) { await Self.speechStatus(.enToZh) }
         start(7) { await Self.speechStatus(.zhToEn) }
+        start(8) { try await Self.professionalTerms() }
     }
 
     private func start(_ index: Int, operation: @escaping @MainActor () async throws -> String) {
@@ -95,13 +97,25 @@ import UniformTypeIdentifiers
         return "样句关键词通过： " + (try sample.validate(result))
     }
 
+    static func professionalTerms() async throws -> String {
+        let samples: [(Direction, String, String)] = [
+            (.enToZh, "Check the counter electrode.", "对电极"),
+            (.zhToEn, "催化剂加速了析氧反应。", "oxygen evolution reaction")
+        ]
+        for (direction, source, target) in samples {
+            let plan = try Terminology(direction: direction, custom: []).plan(source)
+            let result = try await Engine.translateLocal(source, direction, plan)
+            guard result.provider.contains("· 专业"), result.text.localizedCaseInsensitiveContains(target)
+            else { throw CoreError.message("未保留指定译法「\(target)」") }
+        }
+        return "通过 · \(Terminology.count) 组词条，中英双向样句已验证"
+    }
+
     static func speechStatus(_ direction: Direction) async -> String {
-        guard SpeechTranscriber.isAvailable,
-              let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: direction.sourceLocale)) else {
+        guard let recognizer = await LocalRecognizer.select(direction) else {
             return "不可用：本机语音模块不支持该语种"
         }
-        let module = SpeechTranscriber(locale: locale, preset: .timeIndexedProgressiveTranscription)
-        let status = await AssetInventory.status(forModules: [module])
+        let status = await AssetInventory.status(forModules: [recognizer.module])
         let label: String
         switch status {
         case .installed: label = "已安装"
@@ -110,7 +124,7 @@ import UniformTypeIdentifiers
         case .unsupported: label = "不支持"
         @unknown default: label = "状态未知"
         }
-        return "\(locale.identifier) · \(label)（\(status)，未采集声音）"
+        return "\(direction.sourceLocale) · \(recognizer.name) · \(label)（\(status)，未采集声音）"
     }
 
     private static func createFixture(_ url: URL) throws {

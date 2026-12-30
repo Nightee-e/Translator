@@ -20,10 +20,10 @@ import CoreML
                    let response = HTTPURLResponse(url: request.url!, statusCode: self.responseStatus,
                                                   httpVersion: "HTTP/1.1", headerFields: ["Content-Type":"application/json"])!
                    return (self.bytes, response)
-               }, offline: { text, direction in
+               }, offline: { text, direction, _ in
                   self.offlineCalls += 1
                   if self.failOffline { throw CoreError.message("fixture language assets missing") }
-                  return "LOCAL: " + text
+                  return TranslationResult(text: "LOCAL: " + text, provider: "Apple 离线")
                })
     }
 }
@@ -34,11 +34,12 @@ import CoreML
         let args = CommandLine.arguments
         do {
             if args.contains("--engine") { try await engineTests() }
+            else if args.contains("--terms") { try await terminologyTests() }
             else if args.contains("--model") { try await modelTests() }
             else if args.contains("--pcm") { try await pcmTests() }
             else if args.contains("--bridge") { try await bridgeTests() }
             else if args.contains("--ocr") { try await ocrTests() }
-            else { print("Use --engine, --model, --pcm, --bridge, or --ocr") }
+            else { print("Use --engine, --terms, --model, --pcm, --bridge, or --ocr") }
         } catch {
             print("ERROR: \(String(reflecting: error)); \(error.localizedDescription)")
             exit(1)
@@ -185,6 +186,9 @@ import CoreML
         try check(unexpected.0 == 404 && service.offlineCalls == 1, "unrecognized HTTP route rejected")
         let oversized = try await post(port: port, token: currentToken, text: String(repeating: "x", count: 25000))
         try check(oversized.0 == 400 && service.offlineCalls == 1, "HTTP oversized translation rejected")
+        let dictionary = try await post(port: port, token: currentToken, text: "counter electrode")
+        try check(dictionary.0 == 200 && dictionary.1["translation"] as? String == "对电极" &&
+                  service.offlineCalls == 1 && service.calls.isEmpty, "bridge uses the same local dictionary")
         service.failOffline = true
         let failed = try await post(port: port, token: currentToken, text: "Uncached failure")
         try check(failed.0 == 422 && (failed.1["error"] as? String)?.contains("fixture language assets missing") == true, "translation error propagated to HTTP response")
@@ -195,7 +199,7 @@ import CoreML
         try check(bridge.token != currentToken, "restarting bridge rotates token")
         let stale = try await post(port: newPort, token: currentToken)
         try check(stale.0 == 403, "old token rejected after restart")
-        print("12 real loopback HTTP checks passed (fixture translator; no actual Chrome or paid provider).")
+        print("13 real loopback HTTP checks passed (fixture translator; no actual Chrome or paid provider).")
     }
 
     static func makePCM(rate: Double, channels: AVAudioChannelCount, frames: AVAudioFrameCount, int16: Bool = false) throws -> AVAudioPCMBuffer {

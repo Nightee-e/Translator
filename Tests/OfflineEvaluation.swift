@@ -32,14 +32,17 @@ private func lookup(_ pair: BilingualPair, _ d: Direction) -> (full: Bool, bilin
     private lazy var engine = makeEngine()
 
     private func makeEngine(credential: String = "") -> Engine {
-        Engine(defaults: MemoryPreferences(), readCredential: { credential },
+        let prefs = MemoryPreferences()
+        // Preserve an unmodified Apple baseline for the separate A/B evaluation.
+        prefs.set(false, forKey: "professional")
+        return Engine(defaults: prefs, readCredential: { credential },
                writeCredential: { _ in throw CoreError.message("测试禁止保存密钥") },
                transport: { [unowned self] _ in
                    self.transportCalls += 1
                    throw CoreError.message("测试禁止云翻译")
-               }, offline: { [unowned self] text, direction in
+               }, offline: { [unowned self] text, direction, plan in
                    self.appleCalls += 1
-                   return try await Engine.appleTranslate(text, direction)
+                   return try await Engine.translateLocal(text, direction, plan)
                })
     }
 
@@ -236,7 +239,7 @@ private func lookup(_ pair: BilingualPair, _ d: Direction) -> (full: Bool, bilin
     }
 
     private func run() async {
-        print("# Apple 离线翻译与查词实测\n")
+        print("# Apple 原始离线翻译与查词基线（关闭专业术语）\n")
         print("使用内存偏好和已安装的中英语言包。测试材料均为合成文本或图片。")
         print("词典只统计系统识别整词范围且有释义的结果。△ 表示未检出指定译法，同义词、连字符和语境需要人工判断。↵ 表示换行。")
         for d in Direction.allCases {

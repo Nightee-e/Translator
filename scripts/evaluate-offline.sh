@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p .build/ModuleCache dist
 xcrun swiftc -swift-version 5 -target arm64-apple-macos26.0 -module-cache-path "$PWD/.build/ModuleCache" -parse-as-library \
-    Sources/Translator/{Core,Engine,TextCapture}.swift Tests/{Fixtures,OfflineCorpus,OfflineEvaluation}.swift -o .build/offline-evaluation
+    Sources/Translator/{Core,Terminology,Engine,TextCapture}.swift Tests/{Fixtures,OfflineCorpus,OfflineEvaluation}.swift -o .build/offline-evaluation
 # Fail closed if sandbox-exec is unavailable. Never fall back to an unrestricted run.
 python3 - <<'PY'
 from pathlib import Path

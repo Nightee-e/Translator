@@ -64,6 +64,7 @@ extension Direction {
     @Published var dailyLimit: Double { didSet { defaults.set(dailyLimit, forKey: "limit") } }
     @Published var inputRate: Double { didSet { defaults.set(inputRate, forKey: "inputRate") } }
     @Published var outputRate: Double { didSet { defaults.set(outputRate, forKey: "outputRate") } }
+    @Published var professional: Bool { didSet { defaults.set(professional, forKey: "professional") } }
     @Published var terms: String { didSet { defaults.set(terms, forKey: "terms") } }
     @Published private(set) var usage: Usage
     @Published private(set) var hasKey = false
@@ -73,7 +74,8 @@ extension Direction {
     private let readCredential: () -> String
     private let writeCredential: (String) throws -> Void
     private let transport: (URLRequest) async throws -> (Data, URLResponse)
-    private let offline: (String, Direction) async throws -> String
+    private let offline: (String, Direction, TermPlan?) async throws -> TranslationResult
+    private var matchers: [Direction: (String, Terminology)] = [:]
     private var ledger: Ledger
     private var cache = BoundedCache<CacheKey, TranslationResult>(capacity: 128)
     convenience init() {
@@ -81,12 +83,12 @@ extension Direction {
         self.init(defaults: UserDefaults.standard, readCredential: Keychain.read,
                   writeCredential: Keychain.save,
                   transport: { try await session.data(for: $0) },
-                  offline: Self.appleTranslate)
+                  offline: Self.translateLocal)
     }
     init(defaults: TranslationPreferences, readCredential: @escaping () -> String,
          writeCredential: @escaping (String) throws -> Void,
          transport: @escaping (URLRequest) async throws -> (Data, URLResponse),
-         offline: @escaping (String, Direction) async throws -> String) {
+         offline: @escaping (String, Direction, TermPlan?) async throws -> TranslationResult) {
         self.defaults = defaults; self.readCredential = readCredential
         self.writeCredential = writeCredential; self.transport = transport; self.offline = offline
         endpoint = defaults.string(forKey: "endpoint") ?? "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
@@ -94,10 +96,22 @@ extension Direction {
         dailyLimit = defaults.object(forKey: "limit") as? Double ?? 1
         inputRate = defaults.object(forKey: "inputRate") as? Double ?? 0.7
         outputRate = defaults.object(forKey: "outputRate") as? Double ?? 1.95
+        professional = defaults.object(forKey: "professional") as? Bool ?? true
         terms = defaults.string(forKey: "terms") ?? "working electrode=工作电极\nreference electrode=参比电极\ncounter electrode=对电极\nimpedance=阻抗"
         var l = defaults.data(forKey: "usage").flatMap { try? JSONDecoder().decode(Ledger.self, from: $0) } ?? Ledger(day: Ledger.dayKey())
         l.roll(); ledger = l; usage = l.usage
         hasKey = !readCredential().isEmpty
+    }
+    func speechHints(for direction: Direction) -> [String] {
+        guard professional else { return [] }
+        var seen = Set<String>()
+        let entries = parseTerms(terms, direction: direction) + parseTerms(Terminology.builtIn, direction: direction)
+        var hints: [String] = []
+        for item in entries where item.source.count <= 64 {
+            if seen.insert(item.source.lowercased()).inserted { hints.append(item.source) }
+            if hints.count == 100 { break }
+        }
+        return hints
     }
     func saveKey(_ value: String) throws { try writeCredential(value); hasKey = !value.isEmpty }
     private func persist() {
@@ -105,14 +119,14 @@ extension Direction {
         if let d = try? JSONEncoder().encode(ledger) { defaults.set(d, forKey: "usage") }
     }
     func refreshDay() { ledger.roll(); persist() }
-    func translate(_ raw: String, direction: Direction) async throws -> TranslationResult {
+    func translate(_ raw: String, direction: Direction, spoken: Bool = false) async throws -> TranslationResult {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, text.utf8.count <= 24_000 else { throw CoreError.message("请输入非空文本（每段最多 24 KB）。") }
         try Task.checkCancellation()
         refreshDay()
-        let glossary = parseTerms(terms, direction: direction)
+        let termText = terms, enhance = professional
+        let glossary = parseTerms(termText, direction: direction)
         let key = CacheKey(text: text, direction: direction, provider: "qwen-mt-flash|" + endpoint, terms: glossary)
-        let offlineKey = CacheKey(text: text, direction: direction, provider: "apple", terms: [])
         var reason = "离线模式"
         if cloudEnabled && hasKey {
             if let cached = cache.get(key) { return TranslationResult(text: cached.text, provider: "Qwen · 缓存") }
@@ -123,13 +137,66 @@ extension Direction {
             catch { try Task.checkCancellation(); reason = error.localizedDescription }
         } else if cloudEnabled { reason = "尚未保存 API Key" }
         try Task.checkCancellation()
-        if let cached = cache.get(offlineKey) { return TranslationResult(text: cached.text, provider: "Apple 离线 · 缓存（\(reason)）") }
+        let localText = spoken && enhance && direction == .zhToEn ? SpokenTerms.shared.corrected(text) : text
+        let correction = localText == text ? "" : " · 同音校对"
+        let offlineKey = CacheKey(text: localText, direction: direction, provider: enhance ? "apple-terms" : "apple", terms: enhance ? glossary : [])
+        if let cached = cache.get(offlineKey) {
+            return TranslationResult(text: cached.text, provider: "\(cached.provider)\(correction) · 缓存（\(reason)）")
+        }
         do {
-            let translated = try await offline(text, direction)
+            var plan: TermPlan?
+            if enhance {
+                if matchers[direction]?.0 != termText {
+                    matchers[direction] = (termText, try Terminology(direction: direction, custom: glossary))
+                }
+                plan = matchers[direction]?.1.plan(localText)
+            }
+            let result: TranslationResult
+            if let exact = plan?.exact {
+                result = TranslationResult(text: exact, provider: "本地专业词典")
+            } else {
+                result = try await offline(localText, direction, plan)
+            }
             try Task.checkCancellation()
-            let result = TranslationResult(text: translated, provider: "Apple 离线（\(reason)）")
-            cache.set(offlineKey, result); return result
+            cache.set(offlineKey, result)
+            return TranslationResult(text: result.text, provider: "\(result.provider)\(correction)（\(reason)）")
         } catch { try Task.checkCancellation(); throw CoreError.message("\(reason)；本地翻译不可用：\(error.localizedDescription)") }
+    }
+
+    static func translateLocal(_ text: String, _ direction: Direction, _ plan: TermPlan?) async throws -> TranslationResult {
+        if let plan, !plan.hits.isEmpty {
+            try await requireAppleAssets(direction)
+            let session = TranslationSession(installedSource: direction.appleSource, target: direction.appleTarget)
+            // Preserve natural articles, word order and inflections if Apple's
+            // unmodified English sentence already contains every required term.
+            var natural: String?
+            if direction == .zhToEn && text.utf8.count <= 1200 {
+                natural = try? await session.translate(text).targetText
+                try Task.checkCancellation()
+                if let natural, natural != text, let verified = plan.verified(natural) {
+                    return TranslationResult(text: verified, provider: "Apple 离线 · 专业")
+                }
+            }
+            do {
+                let candidate: String?
+                if #available(macOS 26.4, *) {
+                    candidate = try await session.translate(plan.attributed()).targetText
+                } else {
+                    let marked = plan.marked()
+                    candidate = marked.restore(try await session.translate(marked.text).targetText)
+                }
+                try Task.checkCancellation()
+                if let candidate, let checked = plan.verified(candidate) {
+                    return TranslationResult(text: checked, provider: "Apple 离线 · 专业")
+                }
+            } catch is CancellationError { throw CancellationError() }
+            catch { try Task.checkCancellation() }
+            if let natural, !natural.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return TranslationResult(text: natural, provider: "Apple 离线 · 术语未保留")
+            }
+            return TranslationResult(text: try await appleTranslate(text, direction), provider: "Apple 离线 · 术语未保留")
+        }
+        return TranslationResult(text: try await appleTranslate(text, direction), provider: "Apple 离线")
     }
     static func requireAppleAssets(_ direction: Direction) async throws {
         let state = await LanguageAvailability().status(from: direction.appleSource, to: direction.appleTarget)
