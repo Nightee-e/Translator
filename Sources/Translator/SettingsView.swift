@@ -49,7 +49,7 @@ struct SettingsView: View {
             Section {
                 Toggle(isOn: $lookup.enabled) {
                     Label("在其他应用中长按查词", systemImage: "hand.tap")
-                    Text("用力点按或按住约 0.4 秒查词，持续到 1.1 秒译整句。按住选区可直接翻译。")
+                    Text("用力点按或按住约 0.4 秒查词。按住已有选区可直接翻译。")
                 }.toggleStyle(.switch)
                 if lookup.enabled {
                     if #available(macOS 27.3, *) {
@@ -73,6 +73,8 @@ struct SettingsView: View {
                         }
                     }
                 }
+                Toggle("普通按住至 1.1 秒时翻译整句", isOn: $lookup.autoSentence)
+                    .toggleStyle(.switch)
             } header: { Text("长按查词") }
             footer: { Text("在原文框中可直接试用。建议将系统的「查询与数据检测器」设为三指轻点，避免两个弹窗同时出现。部分应用只支持按住。") }
             Section("专业术语") {

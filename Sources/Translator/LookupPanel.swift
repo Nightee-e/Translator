@@ -137,7 +137,7 @@ private struct LookupCard: View {
             }
             if target.sentence != nil {
                 action("翻译整句", symbol: "translate", perform: expand)
-                    .help("继续按住至 1.1 秒可直接翻译整句")
+                    .help("查看所在句子的完整翻译")
             }
             if !target.word || target.sentence == nil {
                 action(result.copied ? "已复制" : "复制译文", symbol: result.copied ? "checkmark" : "doc.on.doc") {
@@ -153,6 +153,51 @@ private struct LookupCard: View {
     }
 }
 
+/// A temporary, click-through highlight. Do not alter another application's
+/// selected range, its clipboard, or its attributed text.
+@MainActor final class LookupHighlightView: NSView {
+    private var marks: [LookupMark] = []
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func update(_ pieces: [LookupMark], origin: CGPoint) {
+        marks = pieces.map { piece in
+            var mark = piece
+            mark.rect = piece.rect.offsetBy(dx: -origin.x, dy: -origin.y)
+            return mark
+        }
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        for mark in marks {
+            let r = mark.rect
+            let backdrop = r.insetBy(dx: -2, dy: -1).integral
+            let text = mark.text.trimmingCharacters(in: .newlines)
+            let size = mark.size ?? min(r.height * 0.79, 128)
+            let font = mark.font.flatMap { NSFont(name: $0, size: size) } ?? NSFont.systemFont(ofSize: size)
+            let caption = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: NSColor.black])
+            let natural = caption.size()
+            let scale = r.width / max(natural.width, 1)
+            let canRender = !text.isEmpty && !text.contains("\n") && natural.height <= r.height * 1.3 &&
+                (0.74...1.28).contains(scale)
+            // Paint dark type over solid yellow when the glyph metrics agree.
+            // Keep the underlying text legible for custom fonts and complex layouts.
+            NSColor.yellow.withAlphaComponent(canRender ? 1 : 0.48).setFill()
+            NSBezierPath(rect: backdrop).fill()
+            if canRender {
+                NSGraphicsContext.saveGraphicsState()
+                NSBezierPath(rect: backdrop).addClip()
+                let transform = NSAffineTransform()
+                transform.translateX(by: r.minX, yBy: (r.midY - natural.height / 2).rounded())
+                transform.scaleX(by: scale, yBy: min(1, r.height / natural.height))
+                transform.concat()
+                caption.draw(at: .zero)
+                NSGraphicsContext.restoreGraphicsState()
+            }
+        }
+    }
+}
+
 /// A nonactivating panel hosts a popover material without making another
 /// application's window resign key. All measurements are in screen points.
 @MainActor final class LookupPanel: NSPanel {
@@ -160,6 +205,7 @@ private struct LookupCard: View {
     private static let tip = CGFloat(11)
     private let material = NSVisualEffectView()
     private let tint = NSImageView()
+    private let marker = LookupHighlightView()
     private let highlight = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                                     backing: .buffered, defer: false)
     private var point = CGPoint.zero
@@ -184,7 +230,8 @@ private struct LookupCard: View {
             panel.isExcludedFromWindowsMenu = true
         }
         highlight.ignoresMouseEvents = true
-        highlight.backgroundColor = NSColor.yellow.withAlphaComponent(0.45)
+        highlight.backgroundColor = .clear
+        highlight.contentView = marker
         highlight.hasShadow = false
         backgroundColor = .clear
         hasShadow = true
@@ -201,18 +248,24 @@ private struct LookupCard: View {
         return CGRect(x: round(x), y: round(max(frame.minY, min(y, frame.maxY - height))), width: width, height: height)
     }
 
-    func present(_ result: LookupResult, at cursor: CGPoint, bounds: CGRect?, expand: @escaping () -> Void, close: @escaping () -> Void) {
+    func present(_ result: LookupResult, at cursor: CGPoint, marks: [LookupMark], expand: @escaping () -> Void, close: @escaping () -> Void) {
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(cursor) }) ?? NSScreen.main else { return }
         screenFrame = screen.visibleFrame.insetBy(dx: 4, dy: 4)
         above = cursor.y - screenFrame.minY < 430 && screenFrame.maxY - cursor.y > cursor.y - screenFrame.minY
+        let visible = marks.filter { LookupGeometry.valid($0.rect) && $0.rect.intersects(screen.frame) }
         var anchor = CGRect(x: cursor.x, y: cursor.y - 14, width: 0, height: 28)
-        if let bounds, bounds.width > 0, bounds.width < 650, bounds.height > 0, bounds.height < 55,
-           bounds.insetBy(dx: -6, dy: -6).contains(cursor) {
-            anchor = bounds.insetBy(dx: -3, dy: -2).integral
-            highlight.setFrame(anchor, display: true)
+        if !visible.isEmpty {
+            anchor = visible.reduce(CGRect.null) { $0.union($1.rect) }.insetBy(dx: -2, dy: -1).integral.intersection(screen.frame)
+            highlight.setFrame(anchor, display: false)
+            marker.update(visible, origin: anchor.origin)
             highlight.orderFrontRegardless()
-        } else { highlight.orderOut(nil) }
-        point = CGPoint(x: anchor.midX, y: above ? anchor.maxY + 1 : anchor.minY - 1)
+            highlight.displayIfNeeded()
+        } else {
+            marker.update([], origin: .zero)
+            highlight.orderOut(nil)
+        }
+        let x = visible.count == 1 ? anchor.midX : cursor.x
+        point = CGPoint(x: x, y: above ? anchor.maxY + 1 : anchor.minY - 1)
         active = result
         let view = NSHostingView(rootView: LookupCard(result: result, expand: expand, close: close) { [weak self, weak result] h in
             guard let self, let result, self.active === result else { return }
@@ -272,6 +325,7 @@ private struct LookupCard: View {
     func dismiss() {
         active = nil
         highlight.orderOut(nil)
+        marker.update([], origin: .zero)
         orderOut(nil)
         host?.removeFromSuperview()
         host = nil

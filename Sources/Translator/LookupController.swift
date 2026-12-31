@@ -17,10 +17,14 @@ import Combine
     private var dictionary: Task<Void, Never>?
     private var expandWhenReady = false
     private var current: LookupResult?
+    private var currentHit: LookupHit?
     private var point = CGPoint.zero
     private let panel = LookupPanel()
     private static let preference = "lookupInOtherApps"
 
+    @Published var autoSentence = UserDefaults.standard.bool(forKey: "lookupAutoSentence") {
+        didSet { UserDefaults.standard.set(autoSentence, forKey: "lookupAutoSentence") }
+    }
     @Published var enabled: Bool {
         didSet {
             UserDefaults.standard.set(enabled, forKey: Self.preference)
@@ -105,6 +109,7 @@ import Combine
         guard local || hardwarePress else { return }
         external = !local
         press = LookupPress(point: cursor, at: ProcessInfo.processInfo.systemUptime)
+        press?.autoSentence = autoSentence
         let clock = Timer(timeInterval: 0.035, repeats: true) { [weak self] timer in
             MainActor.assumeIsolated {
                 guard let self else { timer.invalidate(); return }
@@ -148,24 +153,22 @@ import Combine
             }
             let pid = front?.processIdentifier
             let location = CGPoint(x: cursor.x, y: primary.frame.maxY - cursor.y)
-            let local = editor.flatMap { LookupReader.local($0, at: cursor, selectionOnly: moved) }
+            if let editor {
+                if let hit = LookupReader.local(editor, at: cursor, selectionOnly: moved, custom: custom) {
+                    display(hit)
+                }
+                return
+            }
+            guard let pid else { return }
             let screenHeight = primary.frame.maxY
-            request = Task { [weak self, weak editor] in
-                let match = await Task.detached(priority: .userInitiated) { () -> (LookupTarget, CGRect?)? in
-                    if let pid {
-                        return LookupReader.external(at: location, pid: pid, selectionOnly: moved, custom: custom, screenHeight: screenHeight)
-                    }
-                    return local.flatMap { LookupTarget.resolve($0, custom: custom) }.map { ($0, nil) }
+            request = Task { [weak self] in
+                let match = await Task.detached(priority: .userInitiated) {
+                    LookupReader.external(at: location, pid: pid, selectionOnly: moved, custom: custom, screenHeight: screenHeight)
                 }.value
                 guard !Task.isCancelled, let self else { return }
                 self.request = nil
-                if let pid, NSWorkspace.shared.frontmostApplication?.processIdentifier != pid { return }
-                if let (target, rect) = match {
-                    let visible = self.expandWhenReady ? (target.fullSentence ?? target) : target
-                    let bounds = editor.flatMap { LookupReader.localBounds($0, at: cursor, target: visible) }
-                    self.show(visible, bounds: bounds ?? (visible == target ? rect : nil))
-                    if target.sentence == nil { self.release() }
-                }
+                guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+                if let match { self.display(match) }
             }
         case .sentence:
             expandWhenReady = true
@@ -174,16 +177,23 @@ import Combine
         }
     }
 
-    private func expand() {
-        if let sentence = current?.target.fullSentence { show(sentence) }
+    private func display(_ hit: LookupHit) {
+        show(expandWhenReady ? (hit.fullSentence ?? hit) : hit)
+        if !autoSentence || hit.target.sentence == nil { release() }
     }
 
-    private func show(_ target: LookupTarget, bounds: CGRect? = nil) {
+    private func expand() {
+        if let sentence = currentHit?.fullSentence { show(sentence) }
+    }
+
+    private func show(_ hit: LookupHit) {
+        let target = hit.target
+        currentHit = hit
         translation?.cancel()
         dictionary?.cancel()
         let state = LookupResult(target)
         current = state
-        panel.present(state, at: point, bounds: bounds, expand: { [weak self] in self?.expand() },
+        panel.present(state, at: point, marks: hit.marks, expand: { [weak self] in self?.expand() },
                       close: { [weak self] in self?.dismiss() })
         updateMonitor()
         let professional = engine.professional
@@ -219,6 +229,7 @@ import Combine
         translation?.cancel(); translation = nil
         dictionary?.cancel(); dictionary = nil
         current = nil
+        currentHit = nil
         expandWhenReady = false
         if panel.isVisible { panel.dismiss(); updateMonitor() }
     }

@@ -1,8 +1,8 @@
-import Foundation
+import AppKit
 import NaturalLanguage
 import CoreServices
 
-/// An explicit selection, or bounded text surrounding a UTF-16 hit position.
+/// The range's origin is always the beginning of the sample, in UTF-16.
 enum LookupSample: Sendable {
     case selection(String)
     case position(String, Int)
@@ -12,94 +12,95 @@ struct LookupTarget: Equatable, Sendable {
     let text: String
     let direction: Direction
     let word: Bool
+    let range: NSRange
     let sentence: String?
-
-    func hitRange(in context: NSString, offset: Int) -> NSRange? {
-        let length = text.utf16.count
-        guard offset >= 0, offset < context.length else { return nil }
-        let start = max(0, offset - length + 1)
-        let span = NSRange(location: start, length: min(context.length, offset + length) - start)
-        let r = context.range(of: text, options: .literal, range: span)
-        return NSLocationInRange(offset, r) ? r : nil
-    }
+    let sentenceRange: NSRange?
 
     private static let english = try! NSRegularExpression(pattern: #"[\p{Latin}\p{M}0-9]+(?:['’‐‑-][\p{Latin}\p{M}0-9]+)*"#)
     private static func direction(_ value: String) -> Direction {
         value.range(of: #"\p{Han}"#, options: .regularExpression) == nil ? .enToZh : .zhToEn
     }
 
-    private static func token(_ text: String, index: String.Index, unit: NLTokenUnit, language: NLLanguage) -> String {
-        let tokenizer = NLTokenizer(unit: unit)
-        tokenizer.setLanguage(language)
-        tokenizer.string = text
-        return String(text[tokenizer.tokenRange(at: index)]).trimmingCharacters(in: .whitespacesAndNewlines)
+    private static func trimmed(_ text: NSString, in span: NSRange) -> NSRange? {
+        let content = CharacterSet.whitespacesAndNewlines.inverted
+        let left = text.rangeOfCharacter(from: content, range: span)
+        guard left.location != NSNotFound else { return nil }
+        let right = text.rangeOfCharacter(from: content, options: .backwards, range: span)
+        return NSRange(location: left.location, length: NSMaxRange(right) - left.location)
     }
 
     static func resolve(_ sample: LookupSample, custom: String? = nil) -> Self? {
         switch sample {
         case .selection(let value):
-            return make(value, sentence: nil)
+            let raw = value as NSString
+            guard raw.length <= 4096, let r = trimmed(raw, in: NSRange(location: 0, length: raw.length)) else { return nil }
+            return make(raw, range: r, sentence: nil)
         case .position(let context, let offset):
             let source = context as NSString
             guard offset >= 0, offset < source.length, source.length <= 4096 else { return nil }
-            let char = source.rangeOfComposedCharacterSequence(at: offset)
-            let charText = source.substring(with: char)
-            guard charText.rangeOfCharacter(from: .alphanumerics) != nil else { return nil }
-            let row = source.lineRange(for: char)
-            let line = source.substring(with: row), point = char.location - row.location
-            let dir = direction(charText)
-            let index = String.Index(utf16Offset: point, in: line)
-            let sentence = token(line, index: index, unit: .sentence, language: direction(line) == .zhToEn ? .simplifiedChinese : .english)
-            let word: String
+            let glyph = source.rangeOfComposedCharacterSequence(at: offset)
+            let char = source.substring(with: glyph)
+            guard char.rangeOfCharacter(from: .alphanumerics) != nil else { return nil }
+            let row = source.lineRange(for: glyph)
+            let line = source.substring(with: row), point = glyph.location - row.location
+            let dir = direction(char)
+            let chosen: NSRange
             if let custom, let matcher = try? Terminology(direction: dir, custom: parseTerms(custom, direction: dir)),
                let hit = matcher.plan(line).hits.first(where: { NSLocationInRange(point, $0.range) }) {
-                word = (line as NSString).substring(with: hit.range)
-            } else if let phrase = dictionaryPhrase(line, at: point) {
-                word = phrase
-            } else if dir == .enToZh {
-                guard let hit = english.matches(in: line, range: NSRange(location: 0, length: line.utf16.count))
-                    .first(where: { NSLocationInRange(point, $0.range) }) else { return nil }
-                word = (line as NSString).substring(with: hit.range)
+                chosen = hit.range
             } else {
-                word = token(line, index: index, unit: .word, language: .simplifiedChinese)
+                // AppKit supplies the native double-click boundary. Only extend
+                // it for a dictionary entry that actually encloses the hit.
+                let native = NSAttributedString(string: line).doubleClick(at: point)
+                let lexical = dir == .enToZh ? english.matches(in: line, range: NSRange(location: 0, length: row.length))
+                    .first(where: { NSLocationInRange(point, $0.range) })?.range : nil
+                let base = lexical ?? native
+                let dcs = DCSGetTermRangeInString(nil, line as CFString, point)
+                if dcs.location >= 0, dcs.location <= base.location, dcs.length > base.length,
+                   dcs.length <= 80, dcs.location + dcs.length <= row.length,
+                   dcs.location + dcs.length >= NSMaxRange(base),
+                   NSLocationInRange(point, base) {
+                    let phrase = NSRange(location: dcs.location, length: dcs.length)
+                    let value = (line as NSString).substring(with: phrase)
+                    let valid = value.rangeOfCharacter(from: CharacterSet(charactersIn: ".?!;。！？；\n")) == nil
+                    chosen = valid && (value.contains(" ") || dir == .zhToEn) ? phrase : base
+                } else { chosen = base }
             }
-            return make(word, sentence: sentence)
+            guard chosen.location != NSNotFound, NSLocationInRange(point, chosen),
+                  NSMaxRange(chosen) <= row.length else { return nil }
+            let index = String.Index(utf16Offset: point, in: line)
+            let tokenizer = NLTokenizer(unit: .sentence)
+            tokenizer.setLanguage(direction(line) == .zhToEn ? .simplifiedChinese : .english)
+            tokenizer.string = line
+            let token = NSRange(tokenizer.tokenRange(at: index), in: line)
+            let sentence = trimmed(source, in: NSRange(location: row.location + token.location, length: token.length))
+            return make(source, range: NSRange(location: row.location + chosen.location, length: chosen.length),
+                        sentence: sentence)
         }
     }
 
-    // The active dictionaries also index multiword entries such as "take care of".
-    // Only accept a range containing the pressed character, on this same line.
-    private static func dictionaryPhrase(_ line: String, at point: Int) -> String? {
-        let range = DCSGetTermRangeInString(nil, line as CFString, point)
-        guard range.location >= 0, range.location <= point, range.length > 1, range.length <= 80,
-              point < range.location + range.length, range.location + range.length <= line.utf16.count else { return nil }
-        let phrase = (line as NSString).substring(with: NSRange(location: range.location, length: range.length))
-        guard phrase.contains(" ") || phrase.range(of: #"\p{Han}"#, options: .regularExpression) != nil,
-              phrase.rangeOfCharacter(from: CharacterSet(charactersIn: ".?!;。！？；\n")) == nil else { return nil }
-        return phrase
-    }
-
-    private static func make(_ raw: String, sentence: String?) -> Self? {
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard text.utf16.count <= 4096, text.rangeOfCharacter(from: .letters) != nil else { return nil }
+    private static func make(_ source: NSString, range: NSRange, sentence: NSRange?) -> Self? {
+        let text = source.substring(with: range)
+        guard text.rangeOfCharacter(from: .letters) != nil else { return nil }
         let dir = direction(text)
+        let whole = NSRange(location: 0, length: range.length)
         let word: Bool
         if text.count > 64 { word = false }
-        else if dir == .enToZh {
-            let range = NSRange(location: 0, length: text.utf16.count)
-            word = english.firstMatch(in: text, range: range)?.range == range
-        } else {
-            word = token(text, index: text.startIndex, unit: .word, language: .simplifiedChinese) == text
+        else if dir == .enToZh { word = english.firstMatch(in: text, range: whole)?.range == whole }
+        else { word = NSAttributedString(string: text).doubleClick(at: 0) == whole }
+        let more = sentence.flatMap { s -> NSRange? in
+            guard s.length <= 1024, NSIntersectionRange(s, range) == range,
+                  source.substring(with: s).trimmingCharacters(in: .punctuationCharacters) != text else { return nil }
+            return s
         }
-        let more = sentence.flatMap {
-            $0.utf16.count < 1024 && $0.contains(text) && $0.trimmingCharacters(in: .punctuationCharacters) != text ? $0 : nil
-        }
-        return Self(text: text, direction: dir, word: word, sentence: more)
+        return Self(text: text, direction: dir, word: word, range: range,
+                    sentence: more.map { source.substring(with: $0) }, sentenceRange: more)
     }
 
     var fullSentence: Self? {
-        guard let sentence else { return nil }
-        return Self(text: sentence, direction: Self.direction(sentence), word: false, sentence: nil)
+        guard let sentence, let sentenceRange else { return nil }
+        return Self(text: sentence, direction: Self.direction(sentence), word: false,
+                    range: sentenceRange, sentence: nil, sentenceRange: nil)
     }
 }
 
@@ -164,6 +165,7 @@ struct LookupPress {
     private var start: TimeInterval
     private var shown = false
     private var expanded = false
+    var autoSentence = false
 
     init(point: CGPoint, at now: TimeInterval) { anchor = point; start = now }
 
@@ -172,8 +174,9 @@ struct LookupPress {
             anchor = point; start = now; moved = true
             if shown { expanded = true }
         }
+        if forceClick { expanded = true }
         if !shown, (forceClick && !moved) || now - start >= Self.delay { shown = true; return .lookup }
-        if shown, !expanded, now - start >= Self.expand { expanded = true; return .sentence }
+        if autoSentence, shown, !expanded, now - start >= Self.expand { expanded = true; return .sentence }
         return nil
     }
 }
