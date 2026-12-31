@@ -86,7 +86,7 @@ import Combine
             return
         }
         if event.type == .leftMouseUp { release(); return }
-        if local && event.window === panel { return }
+        if local && panel.owns(event.window) { return }
         if event.type == .scrollWheel {
             if press != nil || panel.isVisible || request != nil { dismiss() }
             return

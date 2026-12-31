@@ -36,8 +36,8 @@ import AppKit
         let selected = LookupReader.local(view, at: point, selectionOnly: true, custom: "")
         check(selected?.target.text == "词典" && selected?.target.sentence == nil && selected?.marks.first?.rect == box,
               "NSTextView selected text keeps highlight geometry")
-        let origin = CGPoint(x: box.minX - 8, y: box.minY - 8)
-        let marker = LookupHighlightView(frame: CGRect(x: 0, y: 0, width: box.width + 16, height: box.height + 16))
+        let origin = CGPoint(x: box.minX - 16, y: box.minY - 16)
+        let marker = LookupHighlightView(frame: CGRect(x: 0, y: 0, width: box.width + 32, height: box.height + 32))
         marker.update(selected?.marks ?? [], origin: origin)
         guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(marker.bounds.width.rounded(.up)),
                                            pixelsHigh: Int(marker.bounds.height.rounded(.up)), bitsPerSample: 8,
@@ -52,7 +52,7 @@ import AppKit
         context.cgContext.clear(marker.bounds)
         marker.draw(marker.bounds)
         NSGraphicsContext.restoreGraphicsState()
-        let yellow = bitmap.colorAt(x: 7, y: bitmap.pixelsHigh / 2)?.usingColorSpace(.sRGB)
+        let yellow = bitmap.colorAt(x: 15, y: bitmap.pixelsHigh / 2)?.usingColorSpace(.sRGB)
         check((yellow?.redComponent ?? 0) > 0.9 && (yellow?.greenComponent ?? 0) > 0.9 &&
               (yellow?.blueComponent ?? 1) < 0.25 && (yellow?.alphaComponent ?? 0) > 0.95,
               "highlight draws opaque yellow beside the glyphs")
@@ -104,10 +104,30 @@ import AppKit
         check(select("  ") == nil && select("😀") == nil && select(String(repeating: "a", count: 4097)) == nil, "ignore empty or oversized samples")
         check(at("test text", " ") == nil && LookupTarget.resolve(.position("Hi", 99)) == nil, "ignore space or invalid position")
         let screen = CGRect(x: -1440, y: 60, width: 1410, height: 760)
-        for point in [CGPoint(x: -1438, y: 818), CGPoint(x: -45, y: 86)] {
-            let rect = LookupPanel.placement(at: point, frame: screen, height: 382, above: point.y < screen.midY)
-            check(screen.contains(rect) && !rect.contains(point), "secondary screen edges")
-        }
+        let normal = CGSize(width: 390, height: 406)
+        let top = LookupPanel.layout(for: CGRect(x: -1438, y: 790, width: 38, height: 24), in: screen)
+        let bottom = LookupPanel.layout(for: CGRect(x: -75, y: 85, width: 38, height: 24), in: screen)
+        check(top.size == normal && top.edge == .minY, "popover below a word near the top")
+        check(bottom.size == normal && bottom.edge == .maxY, "popover above a word near the bottom")
+        let middle = LookupPanel.layout(for: CGRect(x: -700, y: 430, width: 42, height: 20), in: screen)
+        check(middle.size == CGSize(width: 390, height: 350), "limit height to available space on a short display")
+        let narrow = LookupPanel.layout(for: CGRect(x: 10, y: 50, width: 60, height: 20),
+                                        in: CGRect(x: 0, y: 0, width: 360, height: 800))
+        check(narrow.size == CGSize(width: 348, height: 406), "constrain width for narrow visible frames")
+
+        let cjk = select("词典")!
+        let record = LookupEntry.parse("词典 cídiǎn noun dictionary▸ 编写词典 compile a dictionary ▸ 电子词典 digital dictionary",
+                                       for: cjk, professional: false)
+        check(record.pronunciation == "cídiǎn" && record.grammar == "noun" && record.definition == "dictionary",
+              "separate pinyin and grammar without a duplicate headword")
+        check(record.usages.count == 2 && record.usages.first?.source == "编写词典" &&
+              record.usages.last?.target == "digital dictionary", "pair bilingual usage lines")
+        let other = LookupEntry.parse("词典 — 收录词语的工具书", for: cjk, professional: false)
+        check(other.definition == "词典 — 收录词语的工具书" && other.pronunciation == nil,
+              "preserve unrecognized dictionary formats")
+        let ipa = LookupEntry.parse("test | tɛst | noun 测试", for: select("test")!, professional: false)
+        check(ipa.pronunciation == "| tɛst |" && ipa.grammar == "noun" && ipa.definition == "测试",
+              "split English pronunciation from grammar and meaning")
 
         let sentenceLabel = "在 Apple 原生词典里查词，随后再打开词典。"
         checkEditor(sentenceLabel)

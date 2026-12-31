@@ -107,7 +107,9 @@ struct LookupTarget: Equatable, Sendable {
 /// Dictionary Services returns one plain-text record. Keep it in memory only.
 struct LookupEntry: Sendable {
     let pronunciation: String?
+    let grammar: String?
     let definition: String?
+    let usages: [Term]
     let related: [Term]
     let example: Term?
 
@@ -132,18 +134,53 @@ struct LookupEntry: Sendable {
     static func read(_ target: LookupTarget, professional: Bool) -> Self? {
         guard target.word else { return nil }
         let text = target.text
-        var raw = DCSCopyTextDefinition(nil, text as CFString, CFRange(location: 0, length: text.utf16.count))?
+        let raw = DCSCopyTextDefinition(nil, text as CFString, CFRange(location: 0, length: text.utf16.count))?
             .takeRetainedValue() as String? ?? ""
-        let pronunciation: String?
+        return parse(raw, for: target, professional: professional)
+    }
+
+    /// Dictionary Services supplies plain text. Keep unfamiliar formats
+    /// intact, and only separate fields with an unambiguous boundary.
+    static func parse(_ record: String, for target: LookupTarget, professional: Bool) -> Self {
+        let text = target.text
+        var raw = record.trimmingCharacters(in: .whitespacesAndNewlines)
+        var pronunciation: String?
+        var grammar: String?
+        var usages = [Term]()
+        let parts = ["noun", "verb", "adjective", "adverb", "pronoun", "preposition",
+                     "conjunction", "exclamation", "transitive verb", "intransitive verb"]
         if let range = raw.range(of: #"\|[^|\n]{1,96}\|"#, options: .regularExpression),
-           raw.distance(from: raw.startIndex, to: range.lowerBound) <= text.count + 4 {
+           raw[..<range.lowerBound].trimmingCharacters(in: .whitespaces).lowercased() == text.lowercased() {
             pronunciation = String(raw[range])
-            if raw[..<range.lowerBound].trimmingCharacters(in: .whitespaces).lowercased() == text.lowercased() {
-                raw = String(raw[range.upperBound...])
+            raw = String(raw[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+        } else if target.direction == .zhToEn, raw.hasPrefix(text + " ") {
+            let body = String(raw.dropFirst(text.count + 1))
+            if let space = body.firstIndex(of: " "),
+               body[..<space].range(of: #"^[\p{Latin}\p{M}’'·-]+$"#, options: .regularExpression) != nil {
+                let rest = String(body[body.index(after: space)...])
+                if parts.contains(where: { rest.hasPrefix($0 + " ") || rest.hasPrefix("A. " + $0 + " ") }) {
+                    pronunciation = String(body[..<space])
+                    raw = rest
+                }
             }
-        } else { pronunciation = nil }
-        let detail = raw.replacingOccurrences(of: #"\s+([①-⑳]|[A-Z]\. (?:noun|verb|adjective|adverb)|▸|PHRASAL VERBS)"#,
-                                             with: "\n$1", options: .regularExpression)
+        }
+        if let part = parts.first(where: { raw.hasPrefix($0 + " ") }) {
+            grammar = part
+            raw = String(raw.dropFirst(part.count + 1))
+        }
+        if target.direction == .zhToEn && grammar != nil {
+            let sections = raw.components(separatedBy: "▸")
+            for section in sections.dropFirst() {
+                let pair = section.split(separator: " ", maxSplits: 1)
+                guard pair.count == 2, pair[0].range(of: #"\p{Han}"#, options: .regularExpression) != nil,
+                      pair[1].first?.isASCII == true, !section.contains("\n") else { usages = []; break }
+                usages.append(Term(source: String(pair[0]), target: pair[1].trimmingCharacters(in: .whitespaces)))
+            }
+            if !usages.isEmpty { raw = sections[0] }
+        }
+        let detail = raw.replacingOccurrences(of: #"\s*▸"#, with: "\n▸ ", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+([①-⑳]|[A-Z]\. (?:noun|verb|adjective|adverb)|PHRASAL VERBS)"#,
+                                  with: "\n$1", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let related = professional ? parseTerms(Terminology.builtIn, direction: target.direction).filter {
             let key = $0.source.lowercased(), term = text.lowercased()
@@ -151,7 +188,8 @@ struct LookupEntry: Sendable {
             return target.direction == .enToZh ? key.split(whereSeparator: { !$0.isLetter }).contains(Substring(term)) : key.contains(term)
         } : []
         let example = professional ? examples.first { $0.0 == text.lowercased() || $0.1 == text } : nil
-        return LookupEntry(pronunciation: pronunciation, definition: detail.isEmpty ? nil : detail,
+        return LookupEntry(pronunciation: pronunciation, grammar: grammar,
+                           definition: detail.isEmpty ? nil : detail, usages: usages,
                            related: Array(related.prefix(3)), example: example.map { Term(source: $0.2, target: $0.3) })
     }
 }
