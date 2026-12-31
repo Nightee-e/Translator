@@ -40,24 +40,21 @@ struct AudioView: View {
                 }
                 .pickerStyle(.segmented).labelsHidden().fixedSize().disabled(active)
                 Spacer()
-                Menu {
-                    if audio.mode != .microphone {
+                if audio.mode != .microphone {
+                    Menu {
                         Picker("音频来源", selection: $audio.selectedApp) {
                             Text("所有应用").tag("")
                             ForEach(audio.availableApps) { app in Text(app.name).tag(app.id) }
                         }
                         Button(audio.refreshingApps ? "读取中…" : "刷新应用列表") { audio.refreshApps() }
                             .disabled(audio.refreshingApps)
-                        Divider()
-                    }
-                    if audio.mode != .system {
-                        Toggle("麦克风语音处理（实验）", isOn: $audio.voiceProcessing)
-                    }
-                    if audio.mode == .system {
-                        Toggle("朗读译文，播报时暂停识别（实验）", isOn: $audio.speakSystemTranslations)
-                    }
-                } label: { Label("音频选项", systemImage: "slider.horizontal.3") }
-                .menuStyle(.borderlessButton).fixedSize().disabled(active)
+                        if audio.mode == .system {
+                            Divider()
+                            Toggle("朗读译文，播报时暂停识别（实验）", isOn: $audio.speakSystemTranslations)
+                        }
+                    } label: { Label("音频选项", systemImage: "slider.horizontal.3") }
+                    .menuStyle(.borderlessButton).fixedSize().disabled(active)
+                }
                 Button("悬浮字幕", systemImage: "macwindow") { model.showOverlay?() }
                     .buttonStyle(.borderless)
             }.padding(.horizontal, 6)
@@ -119,7 +116,7 @@ struct AudioView: View {
                                 let system = line.input == .system
                                 Label(line.input.rawValue, systemImage: line.input.symbol)
                                     .foregroundStyle(system ? Color.accentColor : Color.orange)
-                                Text(line.direction.rawValue).foregroundStyle(.secondary)
+                                Text(line.directionLabel).foregroundStyle(.secondary)
                                 Spacer()
                                 Text(line.provider).foregroundStyle(.secondary)
                             }.font(.caption)
@@ -182,7 +179,7 @@ struct OverlayView: View {
                     if hasDraft {
                         CaptionDraft(audio: audio, input: input)
                     } else if let latest = audio.lines.last(where: { $0.input == input }) {
-                        Label(input.rawValue + " · " + latest.direction.rawValue, systemImage: input.symbol)
+                        Label(input.rawValue + " · " + latest.directionLabel, systemImage: input.symbol)
                             .font(.caption).foregroundStyle(.secondary)
                         Text(latest.source).font(.system(size: 15)).foregroundStyle(.secondary)
                         Text(latest.translated.isEmpty ? "翻译中…" : latest.translated)

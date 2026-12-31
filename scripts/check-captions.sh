@@ -16,7 +16,7 @@ report="dist/caption$mode$suffix.md"
 if [[ -z "$mode$suffix" ]]; then report=dist/caption-latency.md; fi
 mkdir -p .build/ModuleCache dist
 xcrun swiftc -swift-version 5 -target arm64-apple-macos26.0 -module-cache-path "$PWD/.build/ModuleCache" -parse-as-library \
-    Sources/Translator/{Core,Terminology,Engine,LiveTranslation,CaptionRecognition,Audio}.swift Tests/{Fixtures,SpeechClip,CaptionLatency}.swift -o .build/caption-latency
+    Sources/Translator/{Core,Terminology,Engine,LiveTranslation,CaptionRecognition,MicrophoneProcessor,Audio}.swift Tests/{Fixtures,SpeechClip,CaptionLatency}.swift -o .build/caption-latency
 python3 -u - "$@" <<'PY' | tee "$report"
 import subprocess, sys, tempfile, os
 with tempfile.TemporaryDirectory() as tmp:

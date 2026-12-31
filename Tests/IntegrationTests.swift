@@ -115,13 +115,13 @@ import CoreML
         model.swapLanguages()
         let system = model.audio.captionSink(for: .system)
         let mic = model.audio.captionSink(for: .microphone)
-        system("Take a look", false, 1, .enToZh)
-        mic("看一下", false, 1, .zhToEn)
+        system("Take a look", false, 1, .enToZh, nil)
+        mic("看一下", false, 1, .zhToEn, nil)
         try await Task.sleep(for: .milliseconds(180))
         try check(model.audio.systemPreview == "LOCAL: Take a look" && model.audio.micPreview == "LOCAL: 看一下" &&
                   model.audio.lines.isEmpty && service.calls.isEmpty && engine.usage == Usage(), "two independent drafts never use cloud or enter history")
         model.audio.stop()
-        mic("旧稿", false, 2, .zhToEn)
+        mic("旧稿", false, 2, .zhToEn, nil)
         try check(model.audio.systemPreview.isEmpty && model.audio.micDraft.isEmpty && model.audio.micPreview.isEmpty, "stopping clears drafts and ignores late results")
         model.input = "Measure impedance."
         model.translate()
@@ -146,38 +146,46 @@ import CoreML
         audio.micLanguage = .automatic
 
         let system = audio.captionSink(for: .system), mic = audio.captionSink(for: .microphone)
-        system("系统消息", false, 1, .zhToEn)
-        mic("来自麦克风", false, 1, .zhToEn)
+        system("系统消息", false, 1, .zhToEn, nil)
+        mic("来自麦克风", false, 1, .zhToEn, nil)
         try await Task.sleep(for: .milliseconds(200))
         try check(audio.systemPreview == "LOCAL: 系统消息" && audio.micPreview == "LOCAL: 来自麦克风",
                   "simultaneous same-language previews use separate workers")
-        system("System message", false, 1.2, .enToZh)
+        system("System message", false, 1.2, .enToZh, nil)
         try check(audio.systemDirection == .enToZh && audio.systemPreview.isEmpty &&
                   audio.micDirection == .zhToEn && audio.micPreview == "LOCAL: 来自麦克风",
                   "switching one draft's direction clears only its old translation")
-        system("系统消息", true, 2, .zhToEn)
-        mic("来自麦克风", true, 2, .zhToEn)
-        system("duplicate", true, 2, .enToZh)
-        mic("Hello", true, 4, .enToZh)
-        system("All done", true, 4, .enToZh)
+        system("系统消息", true, 2, .zhToEn, 0.37)
+        mic("来自麦克风", true, 2, .zhToEn, nil)
+        system("duplicate", true, 2, .enToZh, nil)
+        mic("Hello", true, 4, .enToZh, nil)
+        system("All done", true, 4, .enToZh, nil)
         try await Task.sleep(for: .milliseconds(100))
         try check(audio.lines.map(\.input) == [.system, .microphone, .microphone, .system] &&
                   audio.lines.map(\.direction) == [.zhToEn, .zhToEn, .enToZh, .enToZh] &&
                   audio.lines.allSatisfy { $0.translated == "LOCAL: " + $0.source },
                   "finals share timestamps across inputs but never alias sources or repeat")
+        try check(audio.lines.map(\.uncertain) == [true, false, false, false],
+                  "warn only on low-confidence finals without hiding their translations")
         audio.stop()
-        system("Old recording", true, 5, .enToZh)
+        system("Old recording", true, 5, .enToZh, nil)
         try check(audio.lines.count == 4 && audio.systemDirection == nil && audio.micDirection == nil,
                   "stop discards stale finals and both draft directions")
 
         func candidate(_ direction: Direction, _ text: String, _ start: Double, _ end: Double, _ score: Double?) -> SpeechCandidate {
             SpeechCandidate(direction: direction, text: text, final: score != nil, start: start, end: end, confidence: score)
         }
+        try check(!candidate(.zhToEn, "Hello world。", 0, 1, 0.9).hasHan &&
+                  candidate(.zhToEn, "Hello world。", 0, 1, 0.9).translationDirection == .enToZh,
+                  "Chinese punctuation alone does not turn English speech into mixed speech")
         var drafts = [String](), finals = [String](), directions = [Direction]()
-        let selector = CaptionSelector { text, final, _, direction in
+        let selector = CaptionSelector { text, final, _, direction, _ in
             if final { finals.append(text); directions.append(direction) } else { drafts.append(text) }
         }
         selector.receive(candidate(.enToZh, "seems", 0, 0.3, nil))
+        selector.receive(candidate(.enToZh, "seems so", 0, 0.5, nil))
+        try await Task.sleep(for: .milliseconds(450))
+        try check(drafts.isEmpty, "two short phonetic guesses allow time for a Mandarin draft")
         selector.receive(candidate(.zhToEn, "请检查", 0, 0.6, nil))
         selector.receive(candidate(.enToZh, "seems DND", 0, 0.9, nil))
         try check(drafts == ["请检查"], "an early speculative English word cannot displace a Mandarin draft")
@@ -189,7 +197,7 @@ import CoreML
         try check(finals == ["请检查", "Check it."] && directions == [.zhToEn, .enToZh],
                   "opposite arrival orders and a late overlapping candidate yield one winner per utterance")
         selector.receive(candidate(.zhToEn, "谢谢", 6, 7, 0.97))
-        let canceled = CaptionSelector { text, _, _, _ in finals.append(text) }
+        let canceled = CaptionSelector { text, _, _, _, _ in finals.append(text) }
         canceled.receive(candidate(.enToZh, "Pending", 0, 0.5, nil))
         canceled.receive(candidate(.enToZh, "Pending", 0, 1, 0.8))
         canceled.stop()
@@ -198,6 +206,16 @@ import CoreML
         try check(finals == ["请检查", "Check it.", "谢谢"] && directions.last == .zhToEn && drafts == ["请检查"],
                   "a lone final resolves after a bounded wait and canceled timers emit nothing")
         selector.stop()
+        var lecturePreview = [String]()
+        let lecture = CaptionSelector(adaptiveMic: true) { text, final, _, direction, _ in
+            if !final && direction == .enToZh { lecturePreview.append(text) }
+        }
+        lecture.receive(candidate(.zhToEn, "Lecture", 0, 0.6, nil))
+        lecture.receive(candidate(.zhToEn, "Lecture note", 0, 1.1, nil))
+        lecture.receive(candidate(.zhToEn, "Lecture notes", 0, 1.2, nil))
+        try await Task.sleep(for: .milliseconds(440))
+        try check(lecturePreview == ["Lecture notes"], "an English phrase heard only by the multilingual recognizer can still preview")
+        lecture.stop()
         var zh = candidate(.zhToEn, "请检查 API有memoryly", 0, 4, 0.88)
         var en = candidate(.enToZh, "change AP I your memory leak", 0, 4, 0.49)
         func token(_ text: String, _ at: Double) -> CaptionToken {
@@ -402,7 +420,39 @@ import CoreML
         var remaining = 0
         for await _ in queue { remaining += 1 }
         try check(remaining == 1 && overflow.dropCount == 2, "bounded PCM queue reports dropped frames")
-        print("7 native PCM pipeline checks passed (synthetic data, no microphone).")
+        try micProcessorTests()
+        print("PCM pipeline checks passed (synthetic data, no microphone).")
+    }
+
+    private static func micProcessorTests() throws {
+        var processor = MicrophoneProcessor(sampleRate: 16000)
+        var tick = 0
+        func send(_ frames: Int, amplitude: Double, frequency: Double = 500) -> (cuts: Int, level: Int) {
+            var cuts = 0, level = 0
+            for _ in 0..<frames {
+                var block = (0..<160).map { i in
+                    Int16(amplitude * sin(2 * .pi * frequency * Double(tick * 160 + i) / 16000))
+                }
+                if block.withUnsafeMutableBufferPointer({ processor.process($0) }) != nil { cuts += 1 }
+                level = block.map { abs(Int($0)) }.max()!
+                tick += 1
+            }
+            return (cuts, level)
+        }
+        let hum = send(100, amplitude: 230, frequency: 60)
+        try check(hum.cuts == 0 && hum.level < 90, "low room hum is attenuated and creates no segment")
+        _ = send(2, amplitude: 25000)
+        try check(send(100, amplitude: 0).cuts == 0, "a brief impulse cannot trigger a lecture final")
+        let distant = send(120, amplitude: 510)
+        try check(distant.cuts == 0 && distant.level > 900, "sustained quiet speech gets bounded gain")
+        try check(send(10, amplitude: 0).cuts == 0 && send(60, amplitude: 2100).cuts == 0 &&
+                  send(160, amplitude: 0).cuts == 1, "brief hesitation is retained, sustained quiet requests exactly one final")
+        _ = send(160, amplitude: 1100)
+        try check(send(25, amplitude: 0).cuts == 0 && send(20, amplitude: 2000).cuts == 1,
+                  "a resumed phrase requests a cut in the preceding pause without waiting for the hard limit")
+        _ = send(100, amplitude: 0)
+        let nearby = send(570, amplitude: 32500)
+        try check(nearby.cuts == 1 && nearby.level <= 32767, "continuous loud speech forces a bounded segment without integer overflow")
     }
 
     static func ocrTests() async throws {

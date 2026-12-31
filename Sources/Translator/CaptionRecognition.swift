@@ -35,7 +35,7 @@ struct CaptionToken: Sendable {
 
     var latin: Bool {
         text.range(of: "[a-zA-Z]", options: .regularExpression) != nil &&
-        text.range(of: #"\p{Han}"#, options: .regularExpression) == nil
+        text.range(of: #"\p{sc=Han}"#, options: .regularExpression) == nil
     }
 }
 
@@ -48,7 +48,7 @@ struct SpeechCandidate: Sendable {
     let confidence: Double?
     var tokens: [CaptionToken] = []
 
-    var hasHan: Bool { text.range(of: #"\p{Han}"#, options: .regularExpression) != nil }
+    var hasHan: Bool { text.range(of: #"\p{sc=Han}"#, options: .regularExpression) != nil }
     var usable: Bool { text.rangeOfCharacter(from: .letters) != nil }
     var translationDirection: Direction {
         guard direction == .zhToEn, usable else { return direction }
@@ -101,7 +101,7 @@ struct SpeechCandidate: Sendable {
             pieces.append(Self.englishSpan(original, aligned, englishFrame: englishFrame))
         }
         let joined = pieces.joined()
-            .replacingOccurrences(of: #"(?<=\p{Han})(?=[A-Za-z])|(?<=[A-Za-z])(?=\p{Han})"#,
+            .replacingOccurrences(of: #"(?<=\p{sc=Han})(?=[A-Za-z])|(?<=[A-Za-z])(?=\p{sc=Han})"#,
                                   with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return Self(direction: translationDirection, text: joined, final: true,
@@ -134,12 +134,13 @@ struct SpeechCandidate: Sendable {
     }
 }
 
-typealias CaptionSink = (String, Bool, Double, Direction) -> Void
+typealias CaptionSink = (String, Bool, Double, Direction, Double?) -> Void
 
 /// One selector per physical input. Both local modules see identical audio.
 /// Never submit a losing candidate to the translation queue.
 @MainActor final class CaptionSelector {
     private let emit: CaptionSink
+    private let adaptiveMic: Bool
     private var draft: SpeechCandidate?
     private var previewDelay: Task<Void, Never>?
     private var pending: SpeechCandidate?
@@ -147,7 +148,9 @@ typealias CaptionSink = (String, Bool, Double, Direction) -> Void
     private var committed: SpeechCandidate?
     private var stopped = false
 
-    init(emit: @escaping CaptionSink) { self.emit = emit }
+    init(adaptiveMic: Bool = false, emit: @escaping CaptionSink) {
+        self.adaptiveMic = adaptiveMic; self.emit = emit
+    }
 
     func receive(_ item: SpeechCandidate) {
         guard !stopped, item.start.isFinite, item.end.isFinite, item.end > item.start else { return }
@@ -168,39 +171,53 @@ typealias CaptionSink = (String, Bool, Double, Direction) -> Void
             guard item.usable else { return }
             // Volatile results don't normally carry confidence. A Han draft
             // takes precedence over speculative English phonetic matches.
-            if item.direction == .zhToEn {
-                guard item.hasHan else { return }
+            let fallback = item.direction == .zhToEn && !item.hasHan
+            if fallback {
+                // A distant English speaker may reach only the multilingual
+                // recognizer. Wait for a phrase before showing its Latin draft.
+                guard adaptiveMic, item.text.split(whereSeparator: \.isWhitespace).count >= 2 else { return }
+                if let draft, draft.overlaps(item), draft.direction == .enToZh || draft.hasHan { return }
+            }
+            if item.direction == .zhToEn && item.hasHan {
                 previewDelay?.cancel(); previewDelay = nil
             } else if let draft, draft.overlaps(item) {
-                guard draft.direction == .enToZh else { return }
+                guard draft.direction == .enToZh || !draft.hasHan else { return }
             } else {
                 // English dictation often guesses a word just before Mandarin
                 // supplies its first character. Wait once, keeping the latest draft.
                 previewDelay?.cancel()
                 previewDelay = Task { @MainActor [weak self] in
                     do { try await Task.sleep(for: .milliseconds(380)) } catch { return }
+                    // Partial English hypotheses can be phonetic guesses
+                    // even after several updates. Han evidence cancels this
+                    // wait immediately, and longer phrases skip it entirely.
+                    if let first = self?.draft, first.direction == .enToZh,
+                       first.text.split(whereSeparator: \.isWhitespace).count <= 3 {
+                        do { try await Task.sleep(for: .milliseconds(320)) } catch { return }
+                    }
                     guard let self, let draft = self.draft else { return }
                     self.previewDelay = nil
-                    self.emit(draft.text, false, draft.end, draft.direction)
+                    self.emit(draft.text, false, draft.end, draft.translationDirection, nil)
                 }
             }
             draft = item
-            if previewDelay == nil { emit(item.text, false, item.end, item.translationDirection) }
+            if previewDelay == nil { emit(item.text, false, item.end, item.translationDirection, nil) }
             return
         }
         guard !item.text.isEmpty else {
             if draft?.direction == item.direction {
                 previewDelay?.cancel(); previewDelay = nil
                 draft = nil
-                emit("", false, item.end, item.direction)
+                emit("", false, item.end, item.direction, nil)
             }
             return
         }
         pending = item
         // The two speech modules finalize at different times. Bound the wait
         // so silence from one recognizer never stalls the other.
+        let grace = adaptiveMic ? 350 : 650
         wait = Task { @MainActor [weak self] in
-            do { try await Task.sleep(for: .milliseconds(650)) } catch { return }
+            do { try await Task.sleep(for: .milliseconds(grace)) } catch { return }
             guard let self, !self.stopped, let value = self.pending else { return }
             self.commit(value)
         }
@@ -220,7 +237,7 @@ typealias CaptionSink = (String, Bool, Double, Direction) -> Void
         wait?.cancel(); wait = nil
         pending = nil; draft = nil
         committed = item
-        emit(item.text, true, item.end, item.translationDirection)
+        emit(item.text, true, item.end, item.translationDirection, item.confidence)
     }
 
     func stop() {
@@ -246,11 +263,11 @@ struct CaptionFeed: Sendable {
     var names: [String] { lanes.map(\.recognizerName) }
     var dropped: Int { lanes.reduce(0) { $0 + $1.dropped } }
 
-    func prepare(language: CaptionLanguage, engine: Engine, allowDownload: Bool = true,
+    func prepare(language: CaptionLanguage, engine: Engine, allowDownload: Bool = true, adaptiveMic: Bool = false,
                  onResult: @escaping CaptionSink, onError: @escaping (String) -> Void) async throws -> CaptionFeed {
         var inputs = [SpeechInput]()
         let automatic = language == .automatic
-        let selector = automatic ? CaptionSelector(emit: onResult) : nil
+        let selector = automatic ? CaptionSelector(adaptiveMic: adaptiveMic, emit: onResult) : nil
         self.selector = selector
         do {
             for direction in language.directions {
@@ -258,9 +275,9 @@ struct CaptionFeed: Sendable {
                 let lane = SpeechLane()
                 lanes.append(lane)
                 let feed = try await lane.prepareResults(direction: direction, hints: engine.speechHints(for: direction),
-                    allowDownload: allowDownload, confidence: automatic, onResult: { item in
+                    allowDownload: allowDownload, confidence: automatic, adaptiveMic: adaptiveMic, onResult: { item in
                         if let selector { selector.receive(item) }
-                        else { onResult(item.text, item.final, item.end, item.direction) }
+                        else { onResult(item.text, item.final, item.end, item.direction, item.confidence) }
                     }, onError: onError)
                 inputs.append(feed)
             }

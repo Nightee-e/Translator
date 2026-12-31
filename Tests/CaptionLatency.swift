@@ -84,9 +84,10 @@ private func now() -> Int { Int(DispatchTime.now().uptimeNanoseconds / 1_000_000
                 let lane = CaptionLane()
                 lanes.append(lane)
                 let sink = controller.captionSink(for: d)
-                let input = try await lane.prepare(language: settings[index], engine: engine, allowDownload: false, onResult: { text, final, end, direction in
+                let input = try await lane.prepare(language: settings[index], engine: engine, allowDownload: false,
+                    adaptiveMic: d == .microphone, onResult: { text, final, end, direction, confidence in
                     if !final && !text.isEmpty && self.drafts[d] == nil { self.drafts[d] = now() }
-                    sink(text, final, end, direction)
+                    sink(text, final, end, direction, confidence)
                 }, onError: { self.errors.append($0) })
                 inputs.append(input)
                 print("- \(d.rawValue) · \(settings[index].label) · \(lane.names.joined(separator: " + "))")
@@ -123,7 +124,7 @@ private func now() -> Int { Int(DispatchTime.now().uptimeNanoseconds / 1_000_000
                         print("| \(d.rawValue) · \(pair[i].text) | \(lines.map(\.source).joined(separator: " / ")) | 分段或超时，无法单句计时 | — | — | — | — | — | 失败 |")
                         continue
                     }
-                    if mixed && (line.source.range(of: #"\p{Han}"#, options: .regularExpression) == nil ||
+                    if mixed && (line.source.range(of: #"\p{sc=Han}"#, options: .regularExpression) == nil ||
                                  line.source.range(of: "[A-Za-z]", options: .regularExpression) == nil) {
                         print("混合原文缺少中文或英文 · \(line.source)")
                         failures += 1

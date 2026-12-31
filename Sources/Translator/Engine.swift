@@ -158,7 +158,7 @@ extension Direction {
                        enhance: Bool, reason: String?) async throws -> TranslationResult {
         let glossary = enhance ? parseTerms(termText, direction: direction) : []
         try Task.checkCancellation()
-        let hasChinese = direction == .zhToEn || text.range(of: #"\p{Han}"#, options: .regularExpression) != nil
+        let hasChinese = direction == .zhToEn || text.range(of: #"\p{sc=Han}"#, options: .regularExpression) != nil
         let localText = spoken && enhance && hasChinese ? SpokenTerms.shared.corrected(text) : text
         let correction = localText == text ? "" : " · 同音校对"
         let offlineKey = CacheKey(text: localText, direction: direction, provider: enhance ? "apple-terms" : "apple", terms: enhance ? glossary : [])

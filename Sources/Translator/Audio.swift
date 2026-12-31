@@ -60,6 +60,7 @@ final class SystemCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
 @MainActor final class MicCapture {
     private let engine = AVAudioEngine()
     private var tapped = false
+    private(set) var voiceProcessingUnavailable = false
     private var configurationObserver: NSObjectProtocol?
     func start(useVoiceProcessing: Bool, onBuffer: @escaping (AVAudioPCMBuffer) -> Void, onError: @escaping (String) -> Void) async throws {
         guard await AVCaptureDevice.requestAccess(for: .audio) else { throw CoreError.message("请授权麦克风") }
@@ -67,7 +68,7 @@ final class SystemCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         let input = engine.inputNode
         if useVoiceProcessing {
             do { try input.setVoiceProcessingEnabled(true) }
-            catch { throw CoreError.message("Apple Voice Processing 启用失败：\(error.localizedDescription)") }
+            catch { voiceProcessingUnavailable = true }
         }
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else { throw CoreError.message("麦克风输入格式无效") }
@@ -98,10 +99,11 @@ final class SpeechInput: @unchecked Sendable {
     private var stopped = false
     private var muted = false
     private var dropped = 0
+    private var micProcessor: MicrophoneProcessor?
     private var pause: SpeechPause
     private let onPause: ((CMTime) -> Void)?
     init(format: AVAudioFormat, continuation: AsyncStream<AnalyzerInput>.Continuation,
-         pauseSeconds: Double = 0.75, onPause: ((CMTime) -> Void)? = nil) throws {
+         pauseSeconds: Double = 0.75, adaptiveMic: Bool = false, onPause: ((CMTime) -> Void)? = nil) throws {
         self.pause = SpeechPause(threshold: pauseSeconds)
         self.onPause = onPause
         // The current macOS 27 runtime traps when an unsupported Float32 PCM
@@ -112,6 +114,7 @@ final class SpeechInput: @unchecked Sendable {
             throw CoreError.message("语音分析器需要兼容的 Int16 单声道音频格式")
         }
         self.format = format; self.continuation = continuation
+        micProcessor = adaptiveMic ? MicrophoneProcessor(sampleRate: format.sampleRate) : nil
     }
     func send(_ buffer: AVAudioPCMBuffer) {
         lock.lock(); defer { lock.unlock() }
@@ -146,10 +149,19 @@ final class SpeechInput: @unchecked Sendable {
             let channels = UnsafeMutableAudioBufferListPointer(output.mutableAudioBufferList)
             for ch in channels { if let data = ch.mData { memset(data, 0, Int(ch.mDataByteSize)) } }
         }
+        var cut: Int?
+        if !muted, micProcessor != nil, let samples = output.int16ChannelData?[0] {
+            cut = micProcessor?.process(UnsafeMutableBufferPointer(start: samples, count: Int(output.frameLength)))
+        }
         let at = position
         position = CMTimeAdd(position, CMTime(seconds: Double(output.frameLength) / format.sampleRate, preferredTimescale: 48000))
         if case .dropped = continuation.yield(AnalyzerInput(buffer: output, bufferStartTime: at)) { dropped += 1 }
-        if let onPause, !muted, let samples = output.int16ChannelData?[0] {
+        if micProcessor != nil {
+            if let cut {
+                let offset = CMTime(seconds: Double(cut) / format.sampleRate - 0.04, preferredTimescale: 48000)
+                onPause?(CMTimeAdd(at, offset))
+            }
+        } else if let onPause, !muted, let samples = output.int16ChannelData?[0] {
             let range = UnsafeBufferPointer(start: samples, count: Int(output.frameLength))
             let active = range.contains { $0 > 64 || $0 < -64 }
             if pause.observe(active: active, seconds: Double(range.count) / format.sampleRate) {
@@ -190,12 +202,12 @@ enum LocalRecognizer {
     case speech(SpeechTranscriber)
     case dictation(DictationTranscriber)
 
-    static func select(_ direction: Direction, confidence: Bool = false) async -> LocalRecognizer? {
+    static func select(_ direction: Direction, confidence: Bool = false, adaptiveMic: Bool = false) async -> LocalRecognizer? {
         let locale = Locale(identifier: direction.sourceLocale)
         if direction == .enToZh,
            let equivalent = await DictationTranscriber.supportedLocale(equivalentTo: locale),
            await DictationTranscriber.installedLocales.contains(equivalent) {
-            return .dictation(DictationTranscriber(locale: equivalent, contentHints: [],
+            return .dictation(DictationTranscriber(locale: equivalent, contentHints: adaptiveMic ? [.farField] : [],
                 transcriptionOptions: [.punctuation], reportingOptions: [.volatileResults, .frequentFinalization],
                 attributeOptions: confidence ? [.audioTimeRange, .transcriptionConfidence] : [.audioTimeRange]))
         }
@@ -255,10 +267,10 @@ enum LocalRecognizer {
                                  onResult: { onResult($0.text, $0.final, $0.end) }, onError: onError)
     }
 
-    func prepareResults(direction: Direction, hints: [String], allowDownload: Bool, confidence: Bool,
+    func prepareResults(direction: Direction, hints: [String], allowDownload: Bool, confidence: Bool, adaptiveMic: Bool = false,
                         onResult: @escaping (SpeechCandidate) -> Void,
                         onError: @escaping (String) -> Void) async throws -> SpeechInput {
-        guard let recognizer = await LocalRecognizer.select(direction, confidence: confidence) else {
+        guard let recognizer = await LocalRecognizer.select(direction, confidence: confidence, adaptiveMic: adaptiveMic) else {
             throw CoreError.message("本机 SpeechAnalyzer 不支持 \(direction.sourceLocale)")
         }
         let module = recognizer.module
@@ -290,9 +302,9 @@ enum LocalRecognizer {
         // English needs a longer trailing silence to avoid a punctuation-only
         // final. Bound both lanes so unrelated phrases are not merged.
         let feeder = try SpeechInput(format: format, continuation: continuation,
-                                     pauseSeconds: direction == .enToZh ? 1.1 : 0.75) { [weak self, weak a] boundary in
+                                     pauseSeconds: direction == .enToZh ? 1.1 : 0.75, adaptiveMic: adaptiveMic) { [weak self, weak a] boundary in
             Task { @MainActor in
-                guard let self, let a, self.analyzer === a, self.pendingDraft else { return }
+                guard let self, let a, self.analyzer === a, adaptiveMic || self.pendingDraft else { return }
                 try? await a.finalize(through: boundary)
             }
         }
@@ -377,6 +389,8 @@ struct Caption: Identifiable {
     var translated = ""
     var provider = ""
     let direction: Direction
+    let uncertain: Bool
+    var directionLabel: String { direction.rawValue + (uncertain ? " · 识别存疑" : "") }
 }
 private final class PlaybackDelegate: NSObject, AVSpeechSynthesizerDelegate {
     let ended: () -> Void
@@ -394,7 +408,6 @@ private final class PlaybackDelegate: NSObject, AVSpeechSynthesizerDelegate {
     }
     @Published private(set) var systemDirection: Direction?
     @Published private(set) var micDirection: Direction?
-    @Published var voiceProcessing = true
     @Published var speakSystemTranslations = false
     @Published var selectedApp = ""
     @Published private(set) var availableApps: [CaptureApp] = []
@@ -456,7 +469,7 @@ private final class PlaybackDelegate: NSObject, AVSpeechSynthesizerDelegate {
     func start() {
         guard !running, !preparing, !stopping else { return }
         generation = UUID(); let gen = generation
-        let chosen = mode, aec = voiceProcessing, bundleID = selectedApp
+        let chosen = mode, bundleID = selectedApp
         let systemLanguage = self.systemLanguage, micLanguage = self.micLanguage
         preparing = true; status = "准备本地语言模型（首次可能下载）"
         lines = []; pending = []; clearDrafts()
@@ -475,15 +488,20 @@ private final class PlaybackDelegate: NSObject, AVSpeechSynthesizerDelegate {
                 }
                 if chosen != .system {
                     let lane = CaptionLane(); self.micLane = lane
-                    let feed = try await lane.prepare(language: micLanguage, engine: self.engine,
+                    let feed = try await lane.prepare(language: micLanguage, engine: self.engine, adaptiveMic: true,
                         onResult: self.captionSink(for: .microphone), onError: { [weak self] e in self?.fail(e, gen: gen) })
                     try Task.checkCancellation()
                     let capture = MicCapture(); self.mic = capture
-                    try await capture.start(useVoiceProcessing: aec, onBuffer: { feed.send($0) }, onError: { [weak self] message in Task { @MainActor in self?.fail(message, gen: gen) } })
+                    try await capture.start(useVoiceProcessing: chosen == .dual, onBuffer: { feed.send($0) }, onError: { [weak self] message in Task { @MainActor in self?.fail(message, gen: gen) } })
                 }
                 try Task.checkCancellation()
                 guard self.generation == gen else { return }
-                self.preparing = false; self.running = true; self.status = "本地识别中 · 实时预览"
+                self.preparing = false; self.running = true
+                if self.mic?.voiceProcessingUnavailable == true {
+                    self.status = "本地识别中 · 回声处理不可用"
+                } else {
+                    self.status = chosen == .system ? "本地识别中 · 实时预览" : "本地识别中 · 麦克风自适应"
+                }
             } catch {
                 if self.generation == gen { self.stop(message: "启动失败：\(error.localizedDescription)") }
             }
@@ -517,8 +535,8 @@ private final class PlaybackDelegate: NSObject, AVSpeechSynthesizerDelegate {
     // silent fixture runner, which never starts a microphone or output device.
     func captionSink(for input: CaptionSource) -> CaptionSink {
         let gen = generation
-        return { [weak self] text, final, end, direction in
-            self?.receive(text, final, end, input: input, direction: direction, gen: gen)
+        return { [weak self] text, final, end, direction, confidence in
+            self?.receive(text, final, end, input: input, direction: direction, confidence: confidence, gen: gen)
         }
     }
     private func clearDrafts() {
@@ -550,14 +568,15 @@ private final class PlaybackDelegate: NSObject, AVSpeechSynthesizerDelegate {
         }
     }
 
-    private func receive(_ text: String, _ final: Bool, _ end: Double, input: CaptionSource, direction: Direction, gen: UUID) {
+    private func receive(_ text: String, _ final: Bool, _ end: Double, input: CaptionSource, direction: Direction, confidence: Double?, gen: UUID) {
         guard gen == generation else { return }
         let gate = input == .system ? systemGate : micGate
         guard gate.isNew(end: end) else { return }
         updateDraft(final ? "" : text, input: input, direction: direction, gen: gen)
         guard final else { return }
         guard input == .system ? systemGate.accept(text: text, final: final, end: end) : micGate.accept(text: text, final: final, end: end) else { return }
-        let line = Caption(input: input, source: text, direction: direction)
+        // Confidence is only a warning signal, never a correctness percentage.
+        let line = Caption(input: input, source: text, direction: direction, uncertain: (confidence ?? 1) < 0.5)
         lines.append(line)
         if lines.count > 100 { lines.removeFirst(lines.count - 100) }
         if pending.count >= 30 {
@@ -573,7 +592,12 @@ private final class PlaybackDelegate: NSObject, AVSpeechSynthesizerDelegate {
                 do {
                     let result = try await engine.translate(line.source, direction: line.direction, spoken: true)
                     guard gen == generation, !Task.isCancelled else { break }
-                    if let index = lines.firstIndex(where: { $0.id == id }) { lines[index].translated = result.text; lines[index].provider = result.displayProvider }
+                    if let index = lines.firstIndex(where: { $0.id == id }) {
+                        var completed = line
+                        completed.translated = result.text
+                        completed.provider = result.displayProvider
+                        lines[index] = completed
+                    }
                     // Only one-way system playback while the microphone is inactive.
                     // The same-process digital stream is excluded by ScreenCaptureKit.
                     // Skip if the voice is busy rather than building unbounded delayed playback.

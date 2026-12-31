@@ -16,7 +16,7 @@
 ## 已移植源码
 
 - Audicap `AudicapApp.swift` blob `548d96481afc13ccd77b6de2955c50cb8ff8b483`：ScreenCaptureKit 配置和 CMSampleBuffer PCM 拷贝方法。
-- Audicap `Recognizer.swift` blob `c95bfd3a7168d20abfe6f411400dc3c0b3217b82`：音频格式转换及有界音频输入思路。当前实现改为每个来源一条固定语言流，并独立管理取消和采集周期；没有引入 Audicap 录音、自动释放语言资源或云端纠错。
+- Audicap `Recognizer.swift` blob `c95bfd3a7168d20abfe6f411400dc3c0b3217b82`：音频格式转换及有界音频输入思路。每个来源独立管理取消和采集周期，按自动识别或固定方向使用两条或一条语言流。没有引入 Audicap 录音、自动释放语言资源或云端纠错。
 - 对应实现位于 Sources/Translator/Audio.swift，已附来源说明。保留许可原文至 app bundle 的 Resources/ThirdPartyLicenses。
 
 ## 依赖与模型风险
@@ -29,6 +29,14 @@ FluidAudio 声纹相关权重的许可证分开审查：
 - https://huggingface.co/FluidInference/speaker-diarization-coreml/blob/main/PROVENANCE.md
 
 模型仓库明确属于混合许可范围；CC-BY-4.0 声明仅覆盖 NOTICE 指定 Community-1 生成物，不能直接覆盖旧版模型或其他模型。暂未下载、分发任何模型，待固定具体 artifact、revision、校验哈希、归属和署名义务后再添加。声纹须主动同意注册，可删除且默认仅本地。说话人 diarization 无法替代重叠音源分离。
+
+## 麦克风自动处理的设计参考
+
+- [FluidAudio 的分段说明](https://github.com/FluidInference/FluidAudio/blob/main/Documentation/VAD/Segmentation.md) 和 [Silero VAD 的分段实现](https://github.com/snakers4/silero-vad/blob/master/src/silero_vad/utils_vad.py) 介绍了语音起止使用不同阈值、保留短停顿以及限制长段的处理方式。
+- [WebRTC 的增益控制](https://webrtc.googlesource.com/src/+/lkgr/modules/audio_processing/agc2/adaptive_digital_gain_controller.h) 说明了语音电平、噪声和峰值对增益的约束。
+- [Apple 的远场提示](https://developer.apple.com/documentation/speech/dictationtranscriber/contenthint/farfield) 用于麦克风的英文听写模块。[SpeechAnalyzer.finalize](https://developer.apple.com/documentation/speech/speechanalyzer/finalize%28through%3A%29) 用于请求指定时间前的定稿。
+
+构建号 14 的麦克风处理使用本项目独立编写的 Swift 代码和系统框架。按约 10 毫秒的音频帧统计能量，使用自适应阈值判断停顿。以上开源项目仅作设计参考，未复制实现、接入运行库或下载第三方权重。此处没有运行 Silero 或 FluidAudio 的神经网络。
 
 ## 项目许可
 
