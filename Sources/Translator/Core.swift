@@ -148,9 +148,10 @@ enum QwenRequest {
 }
 struct FinalSegmentGate {
     private var lastEnd: Double = -.infinity
+    func isNew(end: Double) -> Bool { end.isFinite && end > lastEnd }
     mutating func accept(text: String, final: Bool, end: Double) -> Bool {
         guard final, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              end.isFinite, end > lastEnd else { return false }
+              isNew(end: end) else { return false }
         lastEnd = end; return true
     }
 }

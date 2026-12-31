@@ -10,6 +10,8 @@ import CoreML
     var key = ""
     var calls = [URLRequest]()
     var offlineCalls = 0
+    var holdNextPreview = false
+    var held: CheckedContinuation<Void, Never>?
     var responseStatus = 200
     var failOffline = false
     var bytes = Data(#"{"choices":[{"message":{"content":"测量阻抗。"}}],"usage":{"prompt_tokens":100,"completion_tokens":50}}"#.utf8)
@@ -22,6 +24,10 @@ import CoreML
                    return (self.bytes, response)
                }, offline: { text, direction, _ in
                   self.offlineCalls += 1
+                  if self.holdNextPreview {
+                      self.holdNextPreview = false
+                      await withCheckedContinuation { self.held = $0 }
+                  }
                   if self.failOffline { throw CoreError.message("fixture language assets missing") }
                   return TranslationResult(text: "LOCAL: " + text, provider: "Apple 离线")
                })
@@ -67,7 +73,7 @@ import CoreML
         try check(model.output == "LOCAL: Sample" && model.provider == "Apple 离线", "show result with compact provider label")
         model.swapLanguages()
         try check(model.direction == .zhToEn && model.input == "LOCAL: Sample" && model.output.isEmpty, "swap uses existing result as input")
-        try check(!model.busy && model.provider.isEmpty && service.offlineCalls == 1 && service.calls.isEmpty, "swap cannot submit another request")
+        try check(!model.busy && model.provider.isEmpty && service.offlineCalls == 1 && service.calls.isEmpty, "swap schedules a preview without submitting immediately")
         model.input = "新内容"
         model.swapLanguages()
         try check(model.input == "新内容" && model.direction == .enToZh, "swapping before translation preserves a draft")
@@ -79,6 +85,48 @@ import CoreML
         while model.busy { await Task.yield() }
         model.input = ""
         try check(model.output.isEmpty && model.provider.isEmpty && !model.busy, "clear resets the shared translation state")
+        try await liveTests()
+    }
+
+    @MainActor static func liveTests() async throws {
+        let service = FixtureService()
+        let engine = service.engine(MemoryPreferences())
+        engine.cloudEnabled = true
+        try engine.saveKey("fixture-key-not-real")
+        let model = Model(engine: engine)
+        service.holdNextPreview = true
+        for character in "Sample" { model.input.append(character) }
+        while service.held == nil { try await Task.sleep(for: .milliseconds(10)) }
+        model.input = "Replacement"
+        service.held?.resume()
+        service.held = nil
+        try await Task.sleep(for: .milliseconds(50))
+        try check(model.output.isEmpty && model.updating, "a superseded preview is never displayed after replacement")
+        while model.updating { try await Task.sleep(for: .milliseconds(10)) }
+        try check(model.output == "LOCAL: Replacement" && service.offlineCalls == 2, "coalesce typing and translate the latest edit")
+        model.swapLanguages()
+        while model.updating { try await Task.sleep(for: .milliseconds(10)) }
+        try check(model.output == "LOCAL: LOCAL: Replacement" && model.direction == .zhToEn, "swap previews in the reverse direction")
+        model.input = "丢弃"
+        model.input = ""
+        try await Task.sleep(for: .milliseconds(260))
+        try check(model.output.isEmpty && !model.updating && service.offlineCalls == 3, "clear cancels a pending preview")
+        model.swapLanguages()
+        let system = model.audio.captionSink(for: .enToZh)
+        let mic = model.audio.captionSink(for: .zhToEn)
+        system("Take a look", false, 1)
+        mic("看一下", false, 1)
+        try await Task.sleep(for: .milliseconds(180))
+        try check(model.audio.systemPreview == "LOCAL: Take a look" && model.audio.micPreview == "LOCAL: 看一下" &&
+                  model.audio.lines.isEmpty && service.calls.isEmpty && engine.usage == Usage(), "two independent drafts never use cloud or enter history")
+        model.audio.stop()
+        mic("旧稿", false, 2)
+        try check(model.audio.systemPreview.isEmpty && model.audio.micDraft.isEmpty && model.audio.micPreview.isEmpty, "stopping clears drafts and ignores late results")
+        model.input = "Measure impedance."
+        model.translate()
+        while model.busy { await Task.yield() }
+        try await Task.sleep(for: .milliseconds(260))
+        try check(service.calls.count == 1 && model.output == "测量阻抗。" && model.provider == "Qwen-MT-Flash", "explicit submit wins over pending preview with one fixture request")
     }
 
     @MainActor static func engineTests() async throws {

@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p .build/ModuleCache dist
 xcrun swiftc -swift-version 5 -target arm64-apple-macos26.0 -module-cache-path "$PWD/.build/ModuleCache" -parse-as-library \
-    Sources/Translator/{Core,Terminology,Engine,Audio}.swift Tests/{Fixtures,CaptionLatency}.swift -o .build/caption-latency
+    Sources/Translator/{Core,Terminology,Engine,LiveTranslation,Audio}.swift Tests/{Fixtures,SpeechClip,CaptionLatency}.swift -o .build/caption-latency
 report=dist/caption-latency.md
 if [[ "${1:-}" == "--short-gap" ]]; then report=dist/caption-short-gap.md; fi
 python3 -u - "$@" <<'PY' | tee "$report"

@@ -14,11 +14,11 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleDisplayName</key><string>Translator</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>0.1.0</string>
-<key>CFBundleVersion</key><string>5</string>
+<key>CFBundleVersion</key><string>6</string>
 <key>LSMinimumSystemVersion</key><string>26.0</string>
 <key>LSUIElement</key><true/>
-<key>NSMicrophoneUsageDescription</key><string>仅在用户主动开启麦克风翻译时，本地识别语音。</string>
-<key>NSSpeechRecognitionUsageDescription</key><string>识别系统音频或麦克风语音，生成双语字幕。</string>
+<key>NSMicrophoneUsageDescription</key><string>仅在你主动开始语音输入或麦克风字幕时采集，本地识别，不保存录音。</string>
+<key>NSSpeechRecognitionUsageDescription</key><string>在本机识别语音，用于听写和实时双语字幕。</string>
 <key>NSScreenCaptureUsageDescription</key><string>用于用户主动开启的系统音频采集和截图OCR。</string>
 <key>NSAudioCaptureUsageDescription</key><string>仅在用户主动开启字幕时采集系统音频。</string>
 </dict></plist>

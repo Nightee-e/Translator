@@ -256,6 +256,7 @@ enum LocalRecognizer {
         recognizerName = recognizer.name
         if await AssetInventory.status(forModules: [module]) != .installed {
             if let request = try await AssetInventory.assetInstallationRequest(supporting: [module]) {
+                try Task.checkCancellation()
                 guard allowDownload else { throw CoreError.message("离线评测需要已安装的本机语音资源") }
                 try await request.downloadAndInstall()
             }
@@ -274,6 +275,7 @@ enum LocalRecognizer {
             }
             format = safe
         }
+        try Task.checkCancellation()
         let a = SpeechAnalyzer(modules: [module])
         let (sequence, continuation) = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy: .bufferingNewest(512))
         // English needs a longer trailing silence to avoid a punctuation-only
@@ -313,6 +315,13 @@ enum LocalRecognizer {
         } catch { await stop(); throw error }
         return feeder
     }
+    /// End a user-initiated dictation after the microphone has already stopped.
+    func finishUtterance() async throws {
+        input?.finish()
+        try await analyzer?.finalizeAndFinishThroughEndOfInput()
+        await results?.value
+    }
+
     func stop() async {
         pendingDraft = false
         input?.finish(); results?.cancel(); results = nil
@@ -357,6 +366,10 @@ private final class PlaybackDelegate: NSObject, AVSpeechSynthesizerDelegate {
     @Published private(set) var status = "未采集"
     @Published private(set) var systemDraft = ""
     @Published private(set) var micDraft = ""
+    @Published private(set) var systemPreview = ""
+    @Published private(set) var micPreview = ""
+    private let systemWorker = LiveTranslation()
+    private let micWorker = LiveTranslation()
     @Published private(set) var lines: [Caption] = []
     private var system: SystemCapture?
     private var mic: MicCapture?
@@ -402,7 +415,7 @@ private final class PlaybackDelegate: NSObject, AVSpeechSynthesizerDelegate {
         generation = UUID(); let gen = generation
         let chosen = mode, aec = voiceProcessing, bundleID = selectedApp
         preparing = true; status = "准备本地语言模型（首次可能下载）"
-        lines = []; pending = []; systemDraft = ""; micDraft = ""
+        lines = []; pending = []; clearDrafts()
         systemGate = FinalSegmentGate(); micGate = FinalSegmentGate()
         startTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -424,7 +437,7 @@ private final class PlaybackDelegate: NSObject, AVSpeechSynthesizerDelegate {
                 }
                 try Task.checkCancellation()
                 guard self.generation == gen else { return }
-                self.preparing = false; self.running = true; self.status = "本地识别中 · 仅定稿翻译"
+                self.preparing = false; self.running = true; self.status = "本地识别中 · 实时预览"
             } catch {
                 if self.generation == gen { self.stop(message: "启动失败：\(error.localizedDescription)") }
             }
@@ -437,7 +450,7 @@ private final class PlaybackDelegate: NSObject, AVSpeechSynthesizerDelegate {
         voice.stopSpeaking(at: .immediate)
         startTask?.cancel(); work?.cancel(); work = nil; pending = []
         let startup = startTask; startTask = nil
-        systemDraft = ""; micDraft = ""; status = message
+        clearDrafts(); status = message
         for i in lines.indices where lines[i].translated.isEmpty { lines[i].translated = "（已停止翻译）" }
         // Stop already-active capture immediately, even if startup is currently
         // waiting for the other lane's language download or permission dialog.
@@ -462,10 +475,36 @@ private final class PlaybackDelegate: NSObject, AVSpeechSynthesizerDelegate {
             self?.receive(text, final, end, direction: direction, gen: gen)
         }
     }
+    private func clearDrafts() {
+        systemWorker.cancel()
+        micWorker.cancel()
+        systemDraft = ""; systemPreview = ""
+        micDraft = ""; micPreview = ""
+    }
+
+    private func updateDraft(_ text: String, direction: Direction, gen: UUID) {
+        let system = direction == .enToZh
+        let worker = system ? systemWorker : micWorker
+        let previous = system ? systemDraft : micDraft
+        guard previous != text else { return }
+        if system { systemDraft = text } else { micDraft = text }
+        if text.isEmpty || !text.hasPrefix(previous) {
+            if system { systemPreview = "" } else { micPreview = "" }
+        }
+        guard text.rangeOfCharacter(from: .alphanumerics) != nil else { worker.cancel(); return }
+        worker.submit(text, direction: direction, spoken: true, engine: engine) { [weak self] result in
+            guard let self, self.generation == gen, case .success(let value) = result else { return }
+            if system, self.systemDraft.hasPrefix(text) { self.systemPreview = value.text }
+            if !system, self.micDraft.hasPrefix(text) { self.micPreview = value.text }
+        }
+    }
+
     private func receive(_ text: String, _ final: Bool, _ end: Double, direction: Direction, gen: UUID) {
         guard gen == generation else { return }
-        if direction == .enToZh { systemDraft = final ? "" : text }
-        else { micDraft = final ? "" : text }
+        let gate = direction == .enToZh ? systemGate : micGate
+        guard gate.isNew(end: end) else { return }
+        updateDraft(final ? "" : text, direction: direction, gen: gen)
+        guard final else { return }
         guard direction == .enToZh ? systemGate.accept(text: text, final: final, end: end) : micGate.accept(text: text, final: final, end: end) else { return }
         let line = Caption(source: text, direction: direction)
         lines.append(line)

@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import Combine
 
-@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate {
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegate, NSWindowDelegate {
     private var statusItem: NSStatusItem!
     private var window: NSWindow!
     private var overlay: NSPanel?
@@ -53,6 +53,7 @@ import Combine
             preferences.label = action
             preferences.toolTip = action
         }
+        window.delegate = self
         window.isReleasedWhenClosed = false
         let host = NSHostingController(rootView: RootView(model: model))
         host.sizingOptions = []
@@ -107,6 +108,7 @@ import Combine
     }
     @objc private func toggleSettings() { model.toggleSettings() }
     private func showWindow() {
+        if quick?.isVisible == true { model.cancelDictation() }
         quick?.orderOut(nil)
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
@@ -116,6 +118,7 @@ import Combine
         if let quick { panel = quick }
         else {
             panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 430, height: 360), styleMask: [.titled, .closable, .resizable, .utilityWindow], backing: .buffered, defer: false)
+            panel.delegate = self
             panel.title = "快速翻译"; panel.isReleasedWhenClosed = false; panel.level = .floating
             let host = NSHostingController(rootView: TranslationView(model: model, engine: model.engine, quick: true))
             host.sizingOptions = []
@@ -158,7 +161,14 @@ import Combine
         panel.orderFrontRegardless()
     }
     @objc private func quit() { NSApp.terminate(nil) }
-    func applicationWillTerminate(_ notification: Notification) { hotkeys?.close(); model.browser.stop() }
+    func windowWillClose(_ notification: Notification) { model.cancelDictation() }
+    func windowWillMiniaturize(_ notification: Notification) { model.cancelDictation() }
+    func applicationDidHide(_ notification: Notification) { model.cancelDictation() }
+    func applicationWillTerminate(_ notification: Notification) {
+        model.cancelDictation()
+        hotkeys?.close()
+        model.browser.stop()
+    }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 }
 @main struct TranslatorApp {

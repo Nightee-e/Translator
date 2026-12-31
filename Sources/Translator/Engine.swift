@@ -119,10 +119,23 @@ extension Direction {
         if let d = try? JSONEncoder().encode(ledger) { defaults.set(d, forKey: "usage") }
     }
     func refreshDay() { ledger.roll(); persist() }
-    func translate(_ raw: String, direction: Direction, spoken: Bool = false) async throws -> TranslationResult {
+    private func validated(_ raw: String) throws -> String {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, text.utf8.count <= 24_000 else { throw CoreError.message("请输入非空文本（每段最多 24 KB）。") }
         try Task.checkCancellation()
+        return text
+    }
+
+    // Deliberately bypass credentials, cloud caches, the usage ledger and
+    // network transport. Transient edits never populate the shared cache.
+    func preview(_ raw: String, direction: Direction, spoken: Bool) async throws -> TranslationResult {
+        let text = try validated(raw)
+        return try await local(text, direction: direction, spoken: spoken, termText: terms,
+                               enhance: professional, reason: nil)
+    }
+
+    func translate(_ raw: String, direction: Direction, spoken: Bool = false) async throws -> TranslationResult {
+        let text = try validated(raw)
         refreshDay()
         let termText = terms, enhance = professional
         let glossary = parseTerms(termText, direction: direction)
@@ -136,11 +149,18 @@ extension Direction {
             } catch is CancellationError { throw CancellationError() }
             catch { try Task.checkCancellation(); reason = error.localizedDescription }
         } else if cloudEnabled { reason = "尚未保存 API Key" }
+        return try await local(text, direction: direction, spoken: spoken, termText: termText,
+                               enhance: enhance, reason: reason)
+    }
+
+    private func local(_ text: String, direction: Direction, spoken: Bool, termText: String,
+                       enhance: Bool, reason: String?) async throws -> TranslationResult {
+        let glossary = enhance ? parseTerms(termText, direction: direction) : []
         try Task.checkCancellation()
         let localText = spoken && enhance && direction == .zhToEn ? SpokenTerms.shared.corrected(text) : text
         let correction = localText == text ? "" : " · 同音校对"
         let offlineKey = CacheKey(text: localText, direction: direction, provider: enhance ? "apple-terms" : "apple", terms: enhance ? glossary : [])
-        if let cached = cache.get(offlineKey) {
+        if let reason, let cached = cache.get(offlineKey) {
             return TranslationResult(text: cached.text, provider: "\(cached.provider)\(correction) · 缓存（\(reason)）")
         }
         do {
@@ -158,9 +178,12 @@ extension Direction {
                 result = try await offline(localText, direction, plan)
             }
             try Task.checkCancellation()
-            cache.set(offlineKey, result)
-            return TranslationResult(text: result.text, provider: "\(result.provider)\(correction)（\(reason)）")
-        } catch { try Task.checkCancellation(); throw CoreError.message("\(reason)；本地翻译不可用：\(error.localizedDescription)") }
+            if let reason {
+                cache.set(offlineKey, result)
+                return TranslationResult(text: result.text, provider: "\(result.provider)\(correction)（\(reason)）")
+            }
+            return TranslationResult(text: result.text, provider: result.provider + correction)
+        } catch { try Task.checkCancellation(); throw CoreError.message("\(reason ?? "离线预览")；本地翻译不可用：\(error.localizedDescription)") }
     }
 
     static func translateLocal(_ text: String, _ direction: Direction, _ plan: TermPlan?) async throws -> TranslationResult {

@@ -119,6 +119,7 @@ struct TranslationView: View {
             .padding(.bottom, inset)
         }
         .onAppear { focused = true }
+        .onChange(of: model.dictating) { if !model.dictating { focused = true } }
     }
 
     private func panes(stacked: Bool) -> some View {
@@ -132,20 +133,42 @@ struct TranslationView: View {
                     Text(source).font(.system(size: quick ? 14 : 16, weight: .semibold))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    if !model.input.isEmpty {
+                    if model.dictating {
+                        if model.dictationState == .preparing || model.dictationState == .finishing {
+                            ProgressView().controlSize(.small)
+                        }
+                        Text(model.dictationState == .listening ? "正在聆听" :
+                             (model.dictationState == .preparing ? "准备中" : "定稿中"))
+                            .font(.caption).foregroundStyle(.secondary)
+                        SymbolButton("停止语音输入", "stop.circle.fill") { model.finishDictation() }
+                            .foregroundStyle(.red).disabled(model.dictationState == .finishing)
+                    } else {
+                        SymbolButton("语音输入，" + source, "mic") { model.startDictation() }
+                            .foregroundStyle(Color.accentColor).disabled(model.busy)
+                    }
+                    if !model.input.isEmpty && !model.dictating {
                         SymbolButton("清空", "xmark.circle.fill") { model.input = ""; focused = true }
                             .foregroundStyle(.secondary)
                     }
                 }.frame(height: 30)
                 ZStack(alignment: .topLeading) {
-                    TextEditor(text: $model.input)
-                        .focused($focused)
-                        .scrollContentBackground(.hidden)
-                        .accessibilityLabel("原文，" + source)
-                        .padding(.horizontal, -5)
-                    if model.input.isEmpty {
-                        Text("输入文本").foregroundStyle(.tertiary).allowsHitTesting(false)
-                            .accessibilityHidden(true)
+                    if model.dictating {
+                        ScrollView {
+                            Text(model.displayedInput.isEmpty ? "请说" + source : model.displayedInput)
+                                .foregroundStyle(model.displayedInput.isEmpty ? .secondary : .primary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .defaultScrollAnchor(.bottom, for: .sizeChanges)
+                    } else {
+                        TextEditor(text: $model.input)
+                            .focused($focused)
+                            .scrollContentBackground(.hidden)
+                            .accessibilityLabel("原文，" + source)
+                            .padding(.horizontal, -5)
+                        if model.input.isEmpty {
+                            Text("输入文本").foregroundStyle(.tertiary).allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                        }
                     }
                 }
                 .font(font).lineSpacing(5)
@@ -163,7 +186,7 @@ struct TranslationView: View {
                     Text(target).font(.system(size: quick ? 14 : 16, weight: .semibold))
                         .foregroundStyle(Color.accentColor)
                     Spacer()
-                    if !model.output.isEmpty {
+                    if !model.output.isEmpty && !model.updating && !model.dictating {
                         SymbolButton("朗读译文", "speaker.wave.2") {
                             model.speak(model.output, language: model.direction.targetLocale)
                         }
@@ -178,11 +201,14 @@ struct TranslationView: View {
                             Text("译文").foregroundStyle(.tertiary)
                         } else {
                             Text(model.output).textSelection(.enabled)
+                                .foregroundStyle(model.updating ? .secondary : .primary)
                         }
                     }
                     .font(font).lineSpacing(5)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                }.id(model.output)
+                }
+                .defaultScrollAnchor(model.dictating ? .bottom : .top, for: .initialOffset)
+                .id(model.output)
             }
             .padding(.horizontal, inset).padding(.vertical, inset - 4)
             .padding(.top, stacked ? 8 : 0)
@@ -201,6 +227,7 @@ struct TranslationView: View {
             }
             .buttonStyle(.glass).buttonBorderShape(.circle)
             .controlSize(quick ? .regular : .large)
+            .disabled(model.dictating)
             .accessibilityLabel("交换语言，当前从" + source + "翻译到" + target)
             .keyboardShortcut("s", modifiers: [.command, .shift])
             .help("交换语言  ⇧⌘S")
@@ -216,6 +243,7 @@ struct TranslationView: View {
                 Button("截图", systemImage: "viewfinder") { model.capture(true, inPlace: true) }
                     .help("截图识别  ⇧⌘O")
             }
+            .disabled(model.dictating)
             .labelStyle(TranslationActionLabel(compact: compact))
             .buttonStyle(.borderless)
             if quick {
@@ -231,18 +259,19 @@ struct TranslationView: View {
                 let provider = model.provider.isEmpty
                     ? (engine.cloudEnabled ? (engine.hasKey ? "Qwen 云翻译" : "未设置密钥") : "Apple 离线")
                     : model.provider
-                Text(provider).font(.callout).foregroundStyle(.secondary)
-                    .lineLimit(1).truncationMode(.tail).help(provider)
+                let current = model.updating ? "离线翻译中…" : provider
+                Text(current).font(.callout).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.tail).help(current)
                 Button { model.translate() } label: {
                     HStack(spacing: 6) {
-                        Text("翻译").fontWeight(.medium)
+                        Text(engine.cloudEnabled && engine.hasKey ? "云翻译" : "翻译").fontWeight(.medium)
                         Image(systemName: "arrow.right").font(.caption.weight(.bold))
                     }.padding(.horizontal, quick ? 2 : 8)
                 }
                 .buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
                 .controlSize(quick ? .regular : .large)
                 .keyboardShortcut(.return, modifiers: .command)
-                .help("翻译  ⌘↩").disabled(empty)
+                .help("翻译  ⌘↩").disabled(empty || model.dictating)
             }
         }
         .frame(minHeight: quick ? 30 : 36)

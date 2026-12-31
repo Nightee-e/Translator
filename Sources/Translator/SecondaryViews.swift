@@ -2,7 +2,7 @@ import SwiftUI
 
 struct AudioView: View {
     @ObservedObject var audio: AudioController
-    let model: Model
+    @ObservedObject var model: Model
     private var active: Bool { audio.running || audio.preparing || audio.stopping }
     private var hasCaptions: Bool {
         !audio.lines.isEmpty || !audio.systemDraft.isEmpty || !audio.micDraft.isEmpty
@@ -75,7 +75,7 @@ struct AudioView: View {
                     Button("开始采集", systemImage: "play.fill") {
                         model.haltSpeech()
                         audio.start()
-                    }.disabled(audio.stopping)
+                    }.disabled(audio.stopping || model.dictating)
                 }
             }
             .controlSize(.large).buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
@@ -103,8 +103,7 @@ struct AudioView: View {
                         }
                         Divider()
                     }
-                    if !audio.systemDraft.isEmpty { Text("系统 · " + audio.systemDraft).foregroundStyle(.secondary) }
-                    if !audio.micDraft.isEmpty { Text("麦克风 · " + audio.micDraft).foregroundStyle(.secondary) }
+                    CaptionDrafts(audio: audio)
                     Color.clear.frame(height: 1).id("end")
                 }.padding(20)
             }
@@ -113,6 +112,30 @@ struct AudioView: View {
             .onChange(of: audio.lines.last?.translated) { scroll.scrollTo("end", anchor: .bottom) }
             .onChange(of: audio.systemDraft) { scroll.scrollTo("end", anchor: .bottom) }
             .onChange(of: audio.micDraft) { scroll.scrollTo("end", anchor: .bottom) }
+            .onChange(of: audio.systemPreview) { scroll.scrollTo("end", anchor: .bottom) }
+            .onChange(of: audio.micPreview) { scroll.scrollTo("end", anchor: .bottom) }
+        }
+    }
+}
+
+private struct CaptionDrafts: View {
+    @ObservedObject var audio: AudioController
+
+    var body: some View {
+        draft("系统音频", source: audio.systemDraft, preview: audio.systemPreview)
+        draft("麦克风", source: audio.micDraft, preview: audio.micPreview)
+    }
+
+    @ViewBuilder private func draft(_ label: String, source: String, preview: String) -> some View {
+        if !source.isEmpty {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(label + " · 离线预览").font(.caption).foregroundStyle(.secondary)
+                Text(source).foregroundStyle(.secondary)
+                if !preview.isEmpty {
+                    Text(preview).font(.system(size: 18, weight: .medium))
+                        .foregroundStyle(Color.accentColor)
+                }
+            }
         }
     }
 }
@@ -129,8 +152,7 @@ struct OverlayView: View {
                 } else {
                     Label(audio.status, systemImage: "waveform").foregroundStyle(.secondary)
                 }
-                if !audio.systemDraft.isEmpty { Text(audio.systemDraft).foregroundStyle(.secondary) }
-                if !audio.micDraft.isEmpty { Text(audio.micDraft).foregroundStyle(.secondary) }
+                CaptionDrafts(audio: audio)
             }.padding(18).frame(maxWidth: .infinity, alignment: .leading)
         }
         .defaultScrollAnchor(.bottom, for: .sizeChanges)
