@@ -69,7 +69,7 @@ import Combine
         window.setContentSize(size)
         window.center()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        statusItem.button?.image = NSImage(systemSymbolName: "character.bubble", accessibilityDescription: "Translator")
+        statusItem.button?.image = BrandMark.menuBarImage()
         let menu = NSMenu()
         menu.addItem(NSMenuItem(title: "文本翻译", action: #selector(text), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "快速翻译  ⌘⇧T", action: #selector(showQuickPanel), keyEquivalent: ""))
