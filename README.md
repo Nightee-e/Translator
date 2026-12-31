@@ -1,12 +1,12 @@
 # Translator
 
-适用于 Apple Silicon Mac 的中英翻译助手，支持文本输入、快捷划词、区域截图 OCR、Chrome 双语阅读和实时字幕。应用默认使用 Apple Translation 离线翻译。Qwen-MT-Flash 云翻译需单独配置和启用。
+适用于 Apple Silicon Mac 的中英翻译助手，支持长按查词、文本输入、快捷划词、区域截图 OCR、Chrome 双语阅读和实时字幕。应用默认使用 Apple Translation 离线翻译。Qwen-MT-Flash 云翻译需单独配置和启用。
 
 目前为 0.1.0 开发预览版。离线专业翻译已通过中英双向样例验收。双路字幕已用合成语音静默实测，真实设备、噪声和回声处理仍需验证。双向译音回传尚未实现。详见 [验收记录](VALIDATION.md)。
 
 ## 本地运行
 
-需要 macOS 26 或更高版本、Apple Silicon 和包含 macOS 26.4 或更新 SDK 的 Xcode Command Line Tools。默认构建直接调用 Swift 编译器，无需下载第三方依赖。生成的应用使用本机临时签名。
+需要 macOS 26 或更高版本、Apple Silicon 和包含 macOS 26.4 或更新 SDK 的 Xcode Command Line Tools。默认构建直接调用 Swift 编译器，无需下载第三方依赖。生成的应用使用本机临时签名。需要 macOS 27.3 分应用授权提示时，请使用包含 macOS 27.3 SDK 与 Swift 6.4.4 或更新版本的工具链。
 
 ```sh
 git clone https://github.com/Nightee-e/Translator.git
@@ -30,6 +30,29 @@ open dist/Translator.app
 点击原文栏的麦克风，按所选原文语言说话。首次使用可能需要下载语音资源并授权麦克风。听写期间会接着已有文字显示识别原文和离线译文。点停止后应用会等待末句定稿。切换页面、关闭或最小化窗口、隐藏应用会取消听写，只保留已确认的文字。听写和实时字幕不能同时采集。
 
 音频来源、语音处理和实验性播报位于字幕页的「音频选项」。
+
+## 长按查词
+
+在主窗口或快捷浮窗的原文框中试用。将指针移到单词上并用力点按，或以普通力度按下并保持。普通长按也支持鼠标左键。单纯把手指放在触控板上不会触发。
+
+| 操作 | 结果 |
+|---|---|
+| 用力点按或按住约 0.42 秒再松开 | 显示单词译义和本机词典释义。有对应条目时显示音标、双语例句和相关术语 |
+| 按在已收录的词组上 | 自动扩展并翻译整个词组，如 `take care of` 或 `reference electrode` |
+| 持续按住至约 1.12 秒 | 切换为指针所在句子的译文，也可点击「翻译整句」 |
+| 在选区内按住 | 以选区为准。也可拖选后保持按下，停留约 0.42 秒 |
+
+卡片在指针附近打开，不替换编辑框中的内容。点其他位置可关闭。自动扩展词组和详细释义受系统「词典」中启用的词库影响。中英文方向由取到的文字决定。
+
+在 [触控板设置](https://support.apple.com/zh-cn/102309) 中将「查询与数据检测器」改为三指轻点，可保留 Apple 词典并避免单指用力点按同时弹出两张卡片。应用不会替你修改这一设置。只有系统向 Translator 交付第二阶段压力事件时才会提前触发。其他情况下请按住约 0.42 秒。全局监听不拦截其他应用的点击、拖动、链接预览或菜单。
+
+跨应用使用需打开「设置 → 长按查词 → 在其他应用中长按查词」。
+
+- macOS 27.3 及以上，点「前往系统设置」，在「隐私与安全 → 系统与 App 保护覆盖」里添加实际运行的 Translator.app，按需选择目标应用。建议按 [Apple 分应用授权说明](https://support.apple.com/en-us/149699) 限制权限。系统授予的控制能力超出读取文字的范围。应用不自动授予权限。
+- 较早版本在「隐私与安全性 → 辅助功能」中授权。临时签名的应用重新构建后可能需要重新授权。
+- 外部应用必须提供可读取的文字或选区。仅提供短标签时可能直接翻译整个标签。图片、扫描件和不暴露文字的画布可改用截图翻译。
+
+此入口只在长按或用力点按时查询文字，使用本机词典和离线翻译，不自动操作剪贴板、截图或调用云翻译。主动点击复制才会写入剪贴板。
 
 ## 离线专业翻译
 
@@ -73,15 +96,17 @@ Chrome 扩展只在主动点击后处理当前页面，单次最多翻译 60 个
 ./scripts/check-offline.sh
 ./scripts/evaluate-offline.sh
 ./scripts/evaluate-professional.sh
+./scripts/check-lookup.sh
 ./scripts/check-live-input.sh
 ./scripts/check-captions.sh
 ./scripts/check-captions.sh --short-gap
 ```
 
-以下四项实测脚本通过 `sandbox-exec` 禁止评测进程联网，使用合成样例与内存偏好，不读取应用密钥。需要已安装的本机资源。报告只写入本机的 `dist/`。
+以下五项实测脚本通过 `sandbox-exec` 禁止评测进程联网，使用合成样例与内存偏好，不读取应用密钥。需要已安装的本机资源。报告只写入本机的 `dist/`。
 
 - `evaluate-offline.sh` 关闭专业模式，用 Apple Translation、系统词典和 Vision 建立基线，输出 `offline-evaluation.md`。
 - `evaluate-professional.sh` 比较原始译文和专业模式，核对歧义、反向匹配、重复术语、图像识别和缓存，输出 `professional-evaluation.md`。
+- `check-lookup.sh` 验证长按计时、单词与词组边界、整句提取、选区、词典和翻译。需要支持测试词组的本机英汉词典。
 - `check-live-input.sh` 按固定节奏逐字键入，并把中英文合成语音送入文本页听写流程。检查首个预览、停止后末句、取消和云请求次数，输出 `live-input.md`。语音资源要求与字幕测试相同。
 - `check-captions.sh` 需要系统语音 Samantha 和 Tingting，以及本机中英语音识别资源。用 `say -o` 生成临时文件，测试后清除。两路语音同时按 20 ms 音频块送入实际识别、排队及翻译流程。测试不采集或播放声音。普通和短间隔模式分别输出 `caption-latency.md` 和 `caption-short-gap.md`。
 

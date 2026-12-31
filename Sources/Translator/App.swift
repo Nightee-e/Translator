@@ -9,6 +9,7 @@ import Combine
     private var quick: NSPanel?
     private var hotkeys: Hotkeys?
     private var model: Model!
+    private var lookup: LookupController!
     private var tabObservation: AnyCancellable?
     private let modesID = NSToolbarItem.Identifier("Translator.modes")
     private let settingsID = NSToolbarItem.Identifier("Translator.settings")
@@ -18,6 +19,7 @@ import Combine
     private lazy var preferences = NSToolbarItem(itemIdentifier: settingsID)
     func applicationDidFinishLaunching(_ notification: Notification) {
         model = Model(engine: Engine())
+        lookup = LookupController(engine: model.engine)
         model.show = { [weak self] in self?.showWindow() }
         model.showOverlay = { [weak self] in self?.showCaptions() }
         model.showQuick = { [weak self] in self?.showQuickPanel() }
@@ -55,9 +57,14 @@ import Combine
         }
         window.delegate = self
         window.isReleasedWhenClosed = false
-        let host = NSHostingController(rootView: RootView(model: model))
+        let host = NSHostingController(rootView: RootView(model: model, lookup: lookup))
         host.sizingOptions = []
         window.contentViewController = host
+        lookup.acceptsLocalWindow = { [weak self] candidate in
+            guard let self else { return false }
+            return candidate === self.quick || (candidate === self.window && self.model.tab == .text)
+        }
+        lookup.start()
         window.contentMinSize = NSSize(width: 520, height: 412)
         window.setContentSize(size)
         window.center()
@@ -163,8 +170,10 @@ import Combine
     @objc private func quit() { NSApp.terminate(nil) }
     func windowWillClose(_ notification: Notification) { model.cancelDictation() }
     func windowWillMiniaturize(_ notification: Notification) { model.cancelDictation() }
-    func applicationDidHide(_ notification: Notification) { model.cancelDictation() }
+    func applicationDidHide(_ notification: Notification) { model.cancelDictation(); lookup.dismiss() }
+    func applicationDidBecomeActive(_ notification: Notification) { lookup?.refresh() }
     func applicationWillTerminate(_ notification: Notification) {
+        lookup.stop()
         model.cancelDictation()
         hotkeys?.close()
         model.browser.stop()

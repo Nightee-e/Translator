@@ -70,6 +70,9 @@ import SelectedTextKit
         throw CoreError.message("没有读取到选中文字；可手动复制或截图 OCR。")
     }
     static func requestAccessibility() {
+        if #available(macOS 27.3, *),
+           let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"),
+           NSWorkspace.shared.open(url) { return }
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(opts)
     }

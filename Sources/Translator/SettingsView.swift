@@ -29,6 +29,7 @@ struct SettingsView: View {
     @ObservedObject var engine: Engine
     let diagnostics: LocalDiagnostics
     @ObservedObject var preparation: OfflinePreparation
+    @ObservedObject var lookup: LookupController
 
     var body: some View {
         Form {
@@ -45,6 +46,35 @@ struct SettingsView: View {
                     Text(preparation.feedback).foregroundStyle(.secondary)
                 }
             }
+            Section {
+                Toggle(isOn: $lookup.enabled) {
+                    Label("在其他应用中长按查词", systemImage: "hand.tap")
+                    Text("用力点按或按住约 0.4 秒查词，持续到 1.1 秒译整句。按住选区可直接翻译。")
+                }.toggleStyle(.switch)
+                if lookup.enabled {
+                    if #available(macOS 27.3, *) {
+                        HStack {
+                            Text(lookup.trusted ? "仅在获准的应用中取词" : "需要为目标应用授权")
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("显示应用位置") { NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL]) }
+                            Button("前往系统设置") { TextCapture.requestAccessibility() }
+                        }
+                        Text("在「系统与 App 保护覆盖」中添加 Translator，选择允许查词的应用。")
+                            .font(.callout).foregroundStyle(.secondary)
+                    } else {
+                        HStack {
+                            Text(lookup.monitoring ? "已开启 · 仅本机处理" :
+                                 (lookup.trusted ? "监听未启动" : "需要辅助功能权限"))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            if !lookup.trusted { Button("请求授权") { TextCapture.requestAccessibility() } }
+                            if !lookup.monitoring { Button("重新检查") { lookup.refresh() } }
+                        }
+                    }
+                }
+            } header: { Text("长按查词") }
+            footer: { Text("在原文框中可直接试用。建议将系统的「查询与数据检测器」设为三指轻点，避免两个弹窗同时出现。部分应用只支持按住。") }
             Section("专业术语") {
                 Toggle(isOn: $engine.professional) {
                     Text("离线专业翻译")

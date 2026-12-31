@@ -4,6 +4,7 @@ import Translation
 
 struct RootView: View {
     @ObservedObject var model: Model
+    let lookup: LookupController
     @StateObject private var preparation = OfflinePreparation()
 
     var body: some View {
@@ -13,7 +14,7 @@ struct RootView: View {
             case .audio: AudioView(audio: model.audio, model: model)
             case .browser: BrowserView(bridge: model.browser)
             case .settings:
-                SettingsView(engine: model.engine, diagnostics: model.diagnostics, preparation: preparation)
+                SettingsView(engine: model.engine, diagnostics: model.diagnostics, preparation: preparation, lookup: lookup)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
