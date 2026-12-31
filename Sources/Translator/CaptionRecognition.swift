@@ -49,7 +49,7 @@ struct SpeechCandidate: Sendable {
     var tokens: [CaptionToken] = []
 
     var hasHan: Bool { text.range(of: #"\p{sc=Han}"#, options: .regularExpression) != nil }
-    var usable: Bool { text.rangeOfCharacter(from: .letters) != nil }
+    var usable: Bool { text.rangeOfCharacter(from: .alphanumerics) != nil }
     var translationDirection: Direction {
         guard direction == .zhToEn, usable else { return direction }
         guard hasHan else { return .enToZh }
@@ -94,11 +94,23 @@ struct SpeechCandidate: Sendable {
             while index < tokens.count, tokens[index].latin { index += 1 }
             let original = tokens[start..<index].map(\.text).joined().trimmingCharacters(in: .whitespaces)
             let last = tokens[index - 1]
-            let aligned = english.tokens.filter {
+            let timed = english.tokens.filter {
                 let middle = ($0.start + $0.end) / 2
-                return middle >= first.start && middle < last.end && $0.latin
+                return middle >= first.start - 0.26 && middle < last.end + 0.18 && $0.latin
             }
-            pieces.append(Self.englishSpan(original, aligned, englishFrame: englishFrame))
+            let aligned = timed.filter {
+                let middle = ($0.start + $0.end) / 2
+                return middle >= first.start && middle < last.end
+            }
+            let originalScore = tokens[start..<index].compactMap(\.confidence).min() ?? 0
+            if !englishFrame, originalScore >= 0.90, !aligned.isEmpty,
+               aligned.allSatisfy({ ($0.confidence ?? 0) < 0.45 }) {
+                pieces.append(original)
+            } else if englishFrame, aligned.contains(where: { ($0.confidence ?? 0) >= 0.65 }) {
+                pieces.append(Self.phrase(aligned))
+            } else {
+                pieces.append(Self.englishSpan(original, timed))
+            }
         }
         let joined = pieces.joined()
             .replacingOccurrences(of: #"(?<=\p{sc=Han})(?=[A-Za-z])|(?<=[A-Za-z])(?=\p{sc=Han})"#,
@@ -108,26 +120,31 @@ struct SpeechCandidate: Sendable {
                     start: start, end: end, confidence: confidence)
     }
 
-    private static func englishSpan(_ original: String, _ aligned: [CaptionToken], englishFrame: Bool) -> String {
+    private static func phrase(_ words: [CaptionToken]) -> String {
+        words.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }.joined(separator: " ")
+    }
+
+    private static func englishSpan(_ original: String, _ aligned: [CaptionToken]) -> String {
         guard !aligned.isEmpty, !original.filter(\.isLetter).allSatisfy(\.isUppercase) else { return original }
-        let alternative = aligned.map(\.text).joined().trimmingCharacters(in: .whitespacesAndNewlines)
-        if englishFrame && aligned.contains(where: { ($0.confidence ?? 0) >= 0.65 }) { return alternative }
-        // A timing boundary can land inside the preceding or following Chinese
-        // syllable. Compare short variants without those edge words and keep
-        // only a close spelling match. Bound the character diff for long spans.
         let lhs = original.lowercased().filter(\.isLetter)
+        let alternative = phrase(aligned)
+        guard lhs.count >= 3, lhs.count <= 80, alternative.count <= 130 else { return original }
         let words = alternative.split(whereSeparator: \.isWhitespace)
-        guard lhs.count >= 3, lhs.count <= 64, alternative.count <= 96 else { return original }
-        var best = original, bestMatch = 0, bestScore = 0.0
-        for candidate in [words[...], words.dropFirst(), words.dropLast(), words.dropFirst().dropLast()] {
-            let value = candidate.joined(separator: " ")
-            let rhs = value.lowercased().filter(\.isLetter)
-            guard rhs.count >= 3 else { continue }
-            let length = lhs.count + rhs.count
-            let matched = length - lhs.difference(from: rhs).count
-            let score = Double(matched) / Double(length)
-            if score >= 0.6 && (matched > bestMatch || (matched == bestMatch && score > bestScore)) {
-                best = value; bestMatch = matched; bestScore = score
+        // Limit edit alignment to a few variants at either time boundary.
+        // Keep the full expression if a shorter guess would drop words.
+        var best = original, bestScore = 0.0
+        for left in 0...min(3, words.count) {
+            for right in 0...min(3, words.count - left) {
+                let candidate = words.dropFirst(left).dropLast(right).joined(separator: " ")
+                let rhs = candidate.lowercased().filter(\.isLetter)
+                guard rhs.count >= 3, rhs.count * 2 >= lhs.count, lhs.count * 2 >= rhs.count else { continue }
+                let length = lhs.count + rhs.count
+                let similarity = Double(length - lhs.difference(from: rhs).count) / Double(length)
+                guard similarity >= (min(lhs.count, rhs.count) < 5 ? 0.65 : 0.60) else { continue }
+                let coverage = similarity * Double(length) / (2 * Double(lhs.count))
+                let score = (coverage * 0.72 + similarity * 0.28)
+                    - 0.16 * max(0, Double(rhs.count) / Double(lhs.count) - 1)
+                if score > bestScore { bestScore = score; best = candidate }
             }
         }
         return best
@@ -136,115 +153,203 @@ struct SpeechCandidate: Sendable {
 
 typealias CaptionSink = (String, Bool, Double, Direction, Double?) -> Void
 
-/// One selector per physical input. Both local modules see identical audio.
-/// Never submit a losing candidate to the translation queue.
+/// One arbiter per input. The multilingual transcript provides a time span,
+/// which can encompass several shorter English dictation results.
 @MainActor final class CaptionSelector {
     private let emit: CaptionSink
-    private let adaptiveMic: Bool
     private var draft: SpeechCandidate?
+    private var bilingualDraft: SpeechCandidate?
+    private var stableHan = false
+    private var lastGrowth = ContinuousClock.now
     private var previewDelay: Task<Void, Never>?
-    private var pending: SpeechCandidate?
+    private var english: [SpeechCandidate] = []
+    private var bilingual: SpeechCandidate?
     private var wait: Task<Void, Never>?
     private var committed: SpeechCandidate?
     private var stopped = false
 
-    init(adaptiveMic: Bool = false, emit: @escaping CaptionSink) {
-        self.adaptiveMic = adaptiveMic; self.emit = emit
-    }
+    init(emit: @escaping CaptionSink) { self.emit = emit }
 
     func receive(_ item: SpeechCandidate) {
         guard !stopped, item.start.isFinite, item.end.isFinite, item.end > item.start else { return }
         if let committed {
-            guard item.end > committed.end, !item.overlaps(committed) else { return }
-        }
-        if let pending {
-            if item.overlaps(pending) {
-                guard item.final, item.direction != pending.direction else { return }
-                let winner = Self.choose(pending, item)
-                commit(winner)
-                return
-            }
-            guard item.start >= pending.start else { return }
-            commit(pending)
+            // Volatile ranges sometimes start at the previous silence, well
+            // before the first word. Only use word ranges to veto a final.
+            guard item.end > committed.end else { return }
+            if item.final && item.overlaps(committed) { return }
         }
         if !item.final {
-            guard item.usable else { return }
-            // Volatile results don't normally carry confidence. A Han draft
-            // takes precedence over speculative English phonetic matches.
-            let fallback = item.direction == .zhToEn && !item.hasHan
-            if fallback {
-                // A distant English speaker may reach only the multilingual
-                // recognizer. Wait for a phrase before showing its Latin draft.
-                guard adaptiveMic, item.text.split(whereSeparator: \.isWhitespace).count >= 2 else { return }
-                if let draft, draft.overlaps(item), draft.direction == .enToZh || draft.hasHan { return }
+            if item.usable { preview(item) }
+            return
+        }
+        guard item.usable else { return }
+        if item.direction == .zhToEn {
+            if bilingual != nil { flush() }
+            if let last = english.last, last.end <= item.start { flush() }
+            bilingual = item
+            bilingualDraft = nil
+            stableHan = false
+        } else {
+            if let other = bilingual, !item.overlaps(other) {
+                if item.end <= other.start { return }
+                flush()
             }
-            if item.direction == .zhToEn && item.hasHan {
-                previewDelay?.cancel(); previewDelay = nil
-            } else if let draft, draft.overlaps(item) {
-                guard draft.direction == .enToZh || !draft.hasHan else { return }
-            } else {
-                // English dictation often guesses a word just before Mandarin
-                // supplies its first character. Wait once, keeping the latest draft.
-                previewDelay?.cancel()
-                previewDelay = Task { @MainActor [weak self] in
-                    do { try await Task.sleep(for: .milliseconds(380)) } catch { return }
-                    // Partial English hypotheses can be phonetic guesses
-                    // even after several updates. Han evidence cancels this
-                    // wait immediately, and longer phrases skip it entirely.
-                    if let first = self?.draft, first.direction == .enToZh,
-                       first.text.split(whereSeparator: \.isWhitespace).count <= 3 {
-                        do { try await Task.sleep(for: .milliseconds(320)) } catch { return }
-                    }
-                    guard let self, let draft = self.draft else { return }
-                    self.previewDelay = nil
-                    self.emit(draft.text, false, draft.end, draft.translationDirection, nil)
+            if let last = english.last {
+                if last.overlaps(item) { return }
+                // A final may arrive between two matching English fragments.
+                // It supersedes the draft and still owns the covered interval.
+                if bilingual != nil {
+                    if english.count >= 8 { flush(); return }
+                } else if !tracking(last) || english.count >= 8 {
+                    flush()
                 }
             }
-            draft = item
-            if previewDelay == nil { emit(item.text, false, item.end, item.translationDirection, nil) }
-            return
+            english.append(item)
         }
-        guard !item.text.isEmpty else {
-            if draft?.direction == item.direction {
-                previewDelay?.cancel(); previewDelay = nil
-                draft = nil
-                emit("", false, item.end, item.direction, nil)
+        if let other = bilingual, let last = english.last {
+            // Allow a short window for a second English fragment, especially
+            // when an embedded English expression occurs at the very end.
+            if other.end > last.end + 0.70 {
+                schedule(milliseconds: other.tokens.contains(where: \.latin) ? 360 : 190)
+            } else {
+                flush()
             }
-            return
+        } else if let other = bilingual {
+            schedule(milliseconds: other.hasHan ? 340 : 640)
+        } else if english.count == 1 {
+            // A short, low-confidence English fragment may arrive before
+            // the multilingual module has produced even its first letter.
+            let uncertain = (item.confidence ?? 0.5) < 0.55 && item.end - item.start < 1.2
+            schedule(milliseconds: uncertain ? 770 : 470)
         }
-        pending = item
-        // The two speech modules finalize at different times. Bound the wait
-        // so silence from one recognizer never stalls the other.
-        let grace = adaptiveMic ? 350 : 650
+    }
+
+    private func tracking(_ english: SpeechCandidate) -> Bool {
+        guard let other = bilingualDraft, stableHan, other.overlaps(english) else { return false }
+        // Weak phonetic guesses can finish while the Mandarin recognizer
+        // holds a stable sentence waiting for its endpoint.
+        return lastGrowth.duration(to: .now) < .milliseconds(english.score < 0.62 ? 2450 : 1220)
+    }
+
+    private func schedule(milliseconds: Int) {
+        wait?.cancel()
         wait = Task { @MainActor [weak self] in
-            do { try await Task.sleep(for: .milliseconds(grace)) } catch { return }
-            guard let self, !self.stopped, let value = self.pending else { return }
-            self.commit(value)
+            let deadline = ContinuousClock.now.advanced(by: .seconds(9))
+            var delay = milliseconds
+            while true {
+                do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+                guard let self, !self.stopped else { return }
+                if self.bilingual == nil, let first = self.english.first,
+                   self.tracking(first), ContinuousClock.now < deadline {
+                    delay = 125
+                    continue
+                }
+                self.flush()
+                return
+            }
         }
+    }
+
+    private func preview(_ item: SpeechCandidate) {
+        if item.direction == .zhToEn {
+            let last = bilingualDraft
+            if item.end > (last?.end ?? 0) || item.text != last?.text { lastGrowth = .now }
+            // Require shared Han evidence across revisions, not two
+            // unrelated English sounds rendered as Chinese characters.
+            if let last, last.overlaps(item), item.hasHan {
+                let common = item.text.commonPrefix(with: last.text)
+                stableHan = common.filter { $0.isLetter && !$0.isASCII }.count >= 2 &&
+                    item.translationDirection == .zhToEn
+            } else { stableHan = false }
+            bilingualDraft = item
+        }
+        if let other = bilingual, other.overlaps(item) { return }
+        if item.direction == .zhToEn && item.translationDirection == .zhToEn {
+            previewDelay?.cancel(); previewDelay = nil
+        } else if item.direction == .zhToEn {
+            guard item.text.split(whereSeparator: \.isWhitespace).count >= 2 else { return }
+            if let draft, draft.direction == .enToZh, draft.overlaps(item) { return }
+        } else if let other = bilingualDraft, other.hasHan, other.overlaps(item),
+                  other.translationDirection == .zhToEn { return }
+
+        let first = draft?.overlaps(item) != true
+        draft = item
+        if first && item.translationDirection == .enToZh {
+            previewDelay?.cancel()
+            previewDelay = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+                if let first = self?.draft, first.direction == .enToZh,
+                   first.text.split(whereSeparator: \.isWhitespace).count <= 3 {
+                    do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+                }
+                guard let self, let draft = self.draft else { return }
+                self.previewDelay = nil
+                self.emit(draft.text, false, draft.end, draft.translationDirection, nil)
+            }
+        }
+        if previewDelay == nil { emit(item.text, false, item.end, item.translationDirection, nil) }
     }
 
     static func choose(_ a: SpeechCandidate, _ b: SpeechCandidate) -> SpeechCandidate {
-        if a.text.isEmpty { return b }
-        if b.text.isEmpty { return a }
-        if a.usable != b.usable { return a.usable ? a : b }
-        if let mixed = a.mixed(with: b) ?? b.mixed(with: a) { return mixed }
-        if a.score == b.score { return a.hasHan ? a : b }
-        return a.score > b.score ? a : b
+        let zh = a.direction == .zhToEn ? a : b
+        let en = a.direction == .enToZh ? a : b
+        guard zh.usable else { return en }
+        guard en.usable else { return zh }
+        guard zh.hasHan else { return en }
+        // The Mandarin recognizer sometimes spells an English opening in
+        // Han characters. Keep a confident English reading of the full phrase.
+        let han = zh.text.filter { !$0.isASCII && $0.isLetter }.count
+        let words = zh.text.split { !$0.isASCII || !$0.isLetter }.count
+        if words >= 2 * han && (en.confidence ?? 0.5) >= 0.65 &&
+            en.end - en.start >= (zh.end - zh.start) * 0.7 &&
+            (zh.text.first?.isASCII == false || han < 2) { return en }
+        if let mixed = zh.mixed(with: en) { return mixed }
+        if han >= 2 && (zh.confidence ?? 0.5) >= 0.5 && (en.confidence ?? 0) < 0.75 { return zh }
+        return en.score > zh.score ? en : zh
     }
 
-    private func commit(_ item: SpeechCandidate) {
-        previewDelay?.cancel(); previewDelay = nil
+    private func flush() {
         wait?.cancel(); wait = nil
-        pending = nil; draft = nil
-        committed = item
-        emit(item.text, true, item.end, item.translationDirection, item.confidence)
+        // A single weak Latin guess from the Mandarin decoder after a
+        // pause can be room noise. Never discard corroborated words, digits,
+        // or the start of a multiword sentence on that account.
+        let stray = english.isEmpty && bilingual.map { value in
+            !value.hasHan && (value.confidence ?? 1) < 0.30 &&
+                value.text.split(whereSeparator: \.isWhitespace).count == 1 &&
+                value.text.contains(where: \.isLetter) && !value.text.contains(where: \.isNumber) &&
+                (committed.map { value.start - $0.end > 0.8 } ?? false)
+        } == true
+        let winner: SpeechCandidate
+        if let first = english.first, let last = english.last {
+            let en = english.count == 1 ? first : SpeechCandidate(
+                direction: .enToZh, text: english.map(\.text).joined(separator: " "), final: true,
+                start: first.start, end: last.end,
+                confidence: english.map { $0.confidence ?? 0.5 }.reduce(0, +) / Double(english.count),
+                tokens: english.flatMap(\.tokens))
+            winner = bilingual.map { Self.choose(en, $0) } ?? en
+        } else if let bilingual { winner = bilingual }
+        else { return }
+        bilingual = nil
+        english.removeAll(keepingCapacity: true)
+        previewDelay?.cancel(); previewDelay = nil
+        draft = nil
+        if let other = bilingualDraft, other.end <= winner.end + 0.4 {
+            bilingualDraft = nil; stableHan = false
+        }
+        if stray {
+            emit("", false, winner.end, winner.translationDirection, nil)
+            return
+        }
+        committed = winner
+        emit(winner.text, true, winner.end, winner.translationDirection, winner.confidence)
     }
 
     func stop() {
         stopped = true
         previewDelay?.cancel(); previewDelay = nil
         wait?.cancel(); wait = nil
-        draft = nil; pending = nil; committed = nil
+        draft = nil; bilingualDraft = nil; bilingual = nil; committed = nil
+        english.removeAll()
     }
 }
 
@@ -267,7 +372,7 @@ struct CaptionFeed: Sendable {
                  onResult: @escaping CaptionSink, onError: @escaping (String) -> Void) async throws -> CaptionFeed {
         var inputs = [SpeechInput]()
         let automatic = language == .automatic
-        let selector = automatic ? CaptionSelector(adaptiveMic: adaptiveMic, emit: onResult) : nil
+        let selector = automatic ? CaptionSelector(emit: onResult) : nil
         self.selector = selector
         do {
             for direction in language.directions {

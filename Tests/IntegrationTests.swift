@@ -207,7 +207,7 @@ import CoreML
                   "a lone final resolves after a bounded wait and canceled timers emit nothing")
         selector.stop()
         var lecturePreview = [String]()
-        let lecture = CaptionSelector(adaptiveMic: true) { text, final, _, direction, _ in
+        let lecture = CaptionSelector { text, final, _, direction, _ in
             if !final && direction == .enToZh { lecturePreview.append(text) }
         }
         lecture.receive(candidate(.zhToEn, "Lecture", 0, 0.6, nil))
@@ -226,9 +226,62 @@ import CoreML
         let combined = CaptionSelector.choose(en, zh)
         try check(combined.text == "请检查 API 有 memory leak" && combined.translationDirection == .zhToEn,
                   "aligned English words repair an embedded term without overwriting Chinese or acronyms")
+        var ordered = [String]()
+        let interleaved = CaptionSelector { text, final, _, _, _ in
+            if final { ordered.append(text) }
+        }
+        interleaved.receive(candidate(.enToZh, "change", 0, 1, 0.2))
+        interleaved.receive(zh)
+        var suffix = candidate(.enToZh, "memory leak", 3, 4.1, 0.84)
+        suffix.tokens = [token("memory leak", 3)]
+        interleaved.receive(suffix)
+        try check(ordered == ["请检查 API 有 memory leak"], "a bilingual final between English fragments merges the suffix")
         try check(candidate(.zhToEn, "Please measure the 电压 before we start.", 0, 3, 0.9).translationDirection == .enToZh &&
                   candidate(.zhToEn, "请检查 reference electrode 的电压", 0, 3, 0.9).translationDirection == .zhToEn,
                   "the sentence frame determines the direction for mixed speech")
+        var resolved = [String]()
+        var finalDirections = [Direction]()
+        let continuous = CaptionSelector { text, final, _, direction, _ in
+            if final { resolved.append(text); finalDirections.append(direction) }
+        }
+        continuous.receive(candidate(.zhToEn, "请核对", 0, 0.9, nil))
+        continuous.receive(candidate(.zhToEn, "请核对线路", 0, 1.5, nil))
+        continuous.receive(candidate(.enToZh, "check it", 0.15, 1.45, 0.26))
+        try await Task.sleep(for: .milliseconds(1450))
+        try check(resolved.isEmpty, "a growing Mandarin draft outlives an early phonetic final")
+        continuous.receive(candidate(.zhToEn, "请核对线路的额定电压", 0, 4.5, nil))
+        continuous.receive(candidate(.enToZh, "didn't tell you", 3.7, 4.45, 0.39))
+        continuous.receive(candidate(.zhToEn, "请核对线路的额定电压。", 0, 4.6, 0.92))
+        try check(resolved == ["请核对线路的额定电压。"], "many English fragments align to one multilingual utterance")
+        continuous.receive(candidate(.zhToEn, "还有 we need more time for discussion", 5, 7.8, 0.61))
+        continuous.receive(candidate(.enToZh, "However, we need more time for discussion.", 5.1, 7.7, 0.96))
+        try check(finalDirections == [.zhToEn, .enToZh] && resolved.last == "However, we need more time for discussion.",
+                  "a brief Han false start does not override a strong English sentence")
+        var postPause = [String]()
+        let quiet = CaptionSelector { text, final, _, _, _ in
+            if final { postPause.append(text) }
+        }
+        quiet.receive(candidate(.zhToEn, "前一句", 0, 1, 0.91))
+        quiet.receive(candidate(.enToZh, "she", 0, 1.1, 0.21))
+        quiet.receive(candidate(.zhToEn, "hue", 3, 3.4, 0.21))
+        continuous.receive(candidate(.enToZh, "another", 9, 9.6, 0.2))
+        continuous.stop()
+        var confident = candidate(.zhToEn, "我们有个 project", 0, 2, 0.97)
+        confident.tokens = [token("我们有个", 0), CaptionToken(text: " project", start: 1, end: 2, confidence: 0.95)]
+        var guess = candidate(.enToZh, "projection", 1, 2, 0.21)
+        guess.tokens = [CaptionToken(text: "projection", start: 1, end: 2, confidence: 0.21)]
+        try check(CaptionSelector.choose(confident, guess).text == "我们有个 project",
+                  "low confidence expansion cannot overwrite a confident code-switched word")
+        try check(candidate(.enToZh, "123", 0, 1, 0.96).usable, "standalone numbers survive arbitration")
+        try await Task.sleep(for: .milliseconds(800))
+        try check(resolved.count == 2, "stopping during a second hypothesis cancels delayed delivery")
+        try check(ordered.count == 1, "the aligned suffix never produces a second caption")
+        interleaved.stop()
+        try check(postPause == ["前一句"], "ignore isolated weak Latin guesses from the Mandarin decoder after silence")
+        quiet.receive(candidate(.zhToEn, "four", 5, 5.4, 0.22))
+        quiet.receive(candidate(.enToZh, "four", 5, 5.4, 0.89))
+        try check(postPause == ["前一句", "four"], "a corroborated short word is never silenced by the noise guard")
+        quiet.stop()
         engine.professional = true
         let corrected = try await engine.preview("Please check 工作惦及 before the test.", direction: .enToZh, spoken: true)
         try check(corrected.text.contains("工作电极") && service.calls.isEmpty,
@@ -451,7 +504,31 @@ import CoreML
         try check(send(25, amplitude: 0).cuts == 0 && send(20, amplitude: 2000).cuts == 1,
                   "a resumed phrase requests a cut in the preceding pause without waiting for the hard limit")
         _ = send(100, amplitude: 0)
-        let nearby = send(570, amplitude: 32500)
+        processor = MicrophoneProcessor(sampleRate: 16000)
+        _ = send(120, amplitude: 80, frequency: 500)
+        _ = send(180, amplitude: 1600)
+        try check(send(16, amplitude: 80).cuts == 0 && send(20, amplitude: 1800).cuts == 1,
+                  "brief return to steady background separates adjacent phrases")
+        processor = MicrophoneProcessor(sampleRate: 16000, microphone: false)
+        _ = send(50, amplitude: 0)
+        let faint = send(160, amplitude: 49)
+        try check(faint.cuts == 0 && faint.level > 60 && send(60, amplitude: 0).cuts == 1,
+                  "very low digital speech still gets level adjustment and one acoustic boundary")
+        processor = MicrophoneProcessor(sampleRate: 16000, microphone: false)
+        _ = send(180, amplitude: 1200)
+        try check(send(9, amplitude: 0).cuts == 0 && send(50, amplitude: 1800).cuts == 0,
+                  "a short digital dropout cannot split a phrase")
+        try check(send(18, amplitude: 0).cuts == 0 && send(20, amplitude: 1600).cuts == 1,
+                  "speech resuming after a deep digital silence cuts once")
+        processor = MicrophoneProcessor(sampleRate: 16000, microphone: false)
+        _ = send(180, amplitude: 1200)
+        try check(send(18, amplitude: 5).cuts == 0 && send(20, amplitude: 1600).cuts == 0,
+                  "a faint syllable of equal duration is not a digital silence")
+        processor = MicrophoneProcessor(sampleRate: 16000)
+        try check(send(540, amplitude: 3500).cuts == 0 && send(17, amplitude: 0).cuts == 0 &&
+                  send(20, amplitude: 3000).cuts == 1, "mature segments prefer a short valley before the hard limit")
+        processor = MicrophoneProcessor(sampleRate: 16000)
+        let nearby = send(880, amplitude: 32500)
         try check(nearby.cuts == 1 && nearby.level <= 32767, "continuous loud speech forces a bounded segment without integer overflow")
     }
 

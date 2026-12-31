@@ -99,11 +99,11 @@ final class SpeechInput: @unchecked Sendable {
     private var stopped = false
     private var muted = false
     private var dropped = 0
-    private var micProcessor: MicrophoneProcessor?
+    private var signalProcessor: MicrophoneProcessor?
     private var pause: SpeechPause
     private let onPause: ((CMTime) -> Void)?
     init(format: AVAudioFormat, continuation: AsyncStream<AnalyzerInput>.Continuation,
-         pauseSeconds: Double = 0.75, adaptiveMic: Bool = false, onPause: ((CMTime) -> Void)? = nil) throws {
+         pauseSeconds: Double = 0.75, adaptiveMic: Bool = false, bilingual: Bool = false, onPause: ((CMTime) -> Void)? = nil) throws {
         self.pause = SpeechPause(threshold: pauseSeconds)
         self.onPause = onPause
         // The current macOS 27 runtime traps when an unsupported Float32 PCM
@@ -114,7 +114,7 @@ final class SpeechInput: @unchecked Sendable {
             throw CoreError.message("语音分析器需要兼容的 Int16 单声道音频格式")
         }
         self.format = format; self.continuation = continuation
-        micProcessor = adaptiveMic ? MicrophoneProcessor(sampleRate: format.sampleRate) : nil
+        signalProcessor = adaptiveMic || bilingual ? MicrophoneProcessor(sampleRate: format.sampleRate, microphone: adaptiveMic) : nil
     }
     func send(_ buffer: AVAudioPCMBuffer) {
         lock.lock(); defer { lock.unlock() }
@@ -150,13 +150,13 @@ final class SpeechInput: @unchecked Sendable {
             for ch in channels { if let data = ch.mData { memset(data, 0, Int(ch.mDataByteSize)) } }
         }
         var cut: Int?
-        if !muted, micProcessor != nil, let samples = output.int16ChannelData?[0] {
-            cut = micProcessor?.process(UnsafeMutableBufferPointer(start: samples, count: Int(output.frameLength)))
+        if !muted, signalProcessor != nil, let samples = output.int16ChannelData?[0] {
+            cut = signalProcessor?.process(UnsafeMutableBufferPointer(start: samples, count: Int(output.frameLength)))
         }
         let at = position
         position = CMTimeAdd(position, CMTime(seconds: Double(output.frameLength) / format.sampleRate, preferredTimescale: 48000))
         if case .dropped = continuation.yield(AnalyzerInput(buffer: output, bufferStartTime: at)) { dropped += 1 }
-        if micProcessor != nil {
+        if signalProcessor != nil {
             if let cut {
                 let offset = CMTime(seconds: Double(cut) / format.sampleRate - 0.04, preferredTimescale: 48000)
                 onPause?(CMTimeAdd(at, offset))
@@ -299,12 +299,12 @@ enum LocalRecognizer {
         try Task.checkCancellation()
         let a = SpeechAnalyzer(modules: [module])
         let (sequence, continuation) = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy: .bufferingNewest(512))
-        // English needs a longer trailing silence to avoid a punctuation-only
-        // final. Bound both lanes so unrelated phrases are not merged.
+        // The two automatic lanes must see the same acoustic boundaries.
+        // Fixed-language dictation keeps its own trailing silence threshold.
         let feeder = try SpeechInput(format: format, continuation: continuation,
-                                     pauseSeconds: direction == .enToZh ? 1.1 : 0.75, adaptiveMic: adaptiveMic) { [weak self, weak a] boundary in
+                                     pauseSeconds: direction == .enToZh ? 1.1 : 0.75, adaptiveMic: adaptiveMic, bilingual: confidence) { [weak self, weak a] boundary in
             Task { @MainActor in
-                guard let self, let a, self.analyzer === a, adaptiveMic || self.pendingDraft else { return }
+                guard let self, let a, self.analyzer === a, adaptiveMic || confidence || self.pendingDraft else { return }
                 try? await a.finalize(through: boundary)
             }
         }

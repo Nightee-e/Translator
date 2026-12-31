@@ -38,6 +38,17 @@ FluidAudio 声纹相关权重的许可证分开审查：
 
 构建号 14 的麦克风处理使用本项目独立编写的 Swift 代码和系统框架。按约 10 毫秒的音频帧统计能量，使用自适应阈值判断停顿。以上开源项目仅作设计参考，未复制实现、接入运行库或下载第三方权重。此处没有运行 Silero 或 FluidAudio 的神经网络。
 
+## 连续双语字幕的设计参考
+
+构建号 15 仍使用系统语音识别和本地翻译。以下项目用于对照设计。本轮未复制上游代码、引入运行依赖或下载模型权重。
+
+- [Whisper-Streaming](https://github.com/ufal/whisper_streaming) 通过相邻迭代的共同部分确认内容。本项目用连续识别草稿中的稳定汉字判断英文近音结果是否需要再等一轮。草稿本身不会进入定稿历史。
+- [WhisperKit 的 AudioStreamTranscriber](https://github.com/argmaxinc/argmax-oss-swift/blob/main/Sources/WhisperKit/Core/Audio/AudioStreamTranscriber.swift) 区分已确认与待确认片段。本项目按输入分别保存待比较的英文短片段和多语结果，用音频时间对齐夹杂的单词。
+- [sherpa 的端点判断](https://github.com/k2-fsa/sherpa/blob/master/docs/source/python/streaming_asr/endpointing.rst) 综合使用停顿及语段时长。本项目还比较停顿期间的能量波动，给持续讲话保留上限。
+- [SimulEval](https://github.com/facebookresearch/SimulEval) 提供同传评测工具。本项目在实际时间线上分别统计首译、末译与参考文本匹配程度，未使用官方评测器或其比赛计分口径。
+
+评测脚本沿用 [FLEURS](https://huggingface.co/datasets/google/fleurs) 和 [ASCEND](https://huggingface.co/datasets/CAiRE/ASCEND) 的官方测试集，按验收记录中的版本在本地抽样。仓库只包含评测代码与汇总结果。没有分发录音和转录。
+
 ## 项目许可
 
 项目尚未选定整体许可证。已移植代码保留上游版权及许可声明。第三方许可文本见 [ThirdPartyLicenses](ThirdPartyLicenses/)，目录同时收录了尚未引入的候选依赖。

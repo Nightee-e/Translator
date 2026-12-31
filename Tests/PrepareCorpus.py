@@ -51,21 +51,26 @@ def fleurs():
     write("replay", [[x, x] for x, _ in pairs if x["lang"] == "zh"])
 
 
-def ascend():
+def ascend(holdout=False):
     import pyarrow.parquet as pq
     data = pq.read_table("full.parquet", columns=["id", "language", "audio", "transcription"])
     indices = [i for i, (lang, text) in enumerate(zip(data["language"].to_pylist(), data["transcription"].to_pylist()))
                if lang == "mixed" and re.search(r"[\u3400-\u9fff]", text) and re.search("[A-Za-z]", text)]
     items = []
-    for i in random.Random(14).sample(indices, 24):
+    chosen = random.Random(14).sample(indices, 24)
+    if holdout:
+        # Preselected second panel, disjoint from the original 24 utterances.
+        remaining = [i for i in indices if i not in chosen]
+        chosen = random.Random(1515).sample(remaining, 24)
+    for i in chosen:
         key = "mix" + data["id"][i].as_py()
         assert re.fullmatch(r"mix[0-9]+", key)
         audio = data["audio"][i].as_py()["bytes"]
         assert audio[:4] == b"RIFF"
         Path(key + ".wav").write_bytes(audio)
         items.append(dict(key=key, lang="mix", ref=data["transcription"][i].as_py()))
-    write("ascend", [items[i:i+2] for i in range(0, len(items), 2)])
+    write("holdout" if holdout else "ascend", [items[i:i+2] for i in range(0, len(items), 2)])
 
 
 if __name__ == "__main__":
-    {"fleurs": fleurs, "ascend": ascend}[sys.argv[1]]()
+    {"fleurs": fleurs, "ascend": ascend, "holdout": lambda: ascend(True)}[sys.argv[1]]()
