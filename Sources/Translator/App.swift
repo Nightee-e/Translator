@@ -18,7 +18,7 @@ import Combine
         target: self, action: #selector(selectMode))
     private lazy var preferences = NSToolbarItem(itemIdentifier: settingsID)
     func applicationDidFinishLaunching(_ notification: Notification) {
-        model = Model(engine: Engine())
+        model = Model(engine: Engine(), captionPreferences: UserDefaults.standard)
         lookup = LookupController(engine: model.engine)
         model.show = { [weak self] in self?.showWindow() }
         model.showOverlay = { [weak self] in self?.showCaptions() }
@@ -152,13 +152,16 @@ import Combine
     @objc private func settings() { model.tab = .settings; showWindow() }
     @objc func showCaptions() {
         if let overlay { overlay.orderFrontRegardless(); return }
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 600, height: 185), styleMask: [.titled, .closable, .resizable, .nonactivatingPanel], backing: .buffered, defer: false)
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 600, height: 248), styleMask: [.titled, .closable, .resizable, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.title = "实时双语字幕"
         panel.isReleasedWhenClosed = false
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.hidesOnDeactivate = false
-        panel.contentViewController = NSHostingController(rootView: OverlayView(audio: model.audio))
+        let host = NSHostingController(rootView: OverlayView(audio: model.audio))
+        host.sizingOptions = []
+        panel.contentViewController = host
+        panel.setContentSize(NSSize(width: 600, height: 248))
         panel.contentMinSize = NSSize(width: 320, height: 100)
         if let screen = NSScreen.main {
             let frame = screen.visibleFrame

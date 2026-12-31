@@ -86,6 +86,7 @@ import CoreML
         model.input = ""
         try check(model.output.isEmpty && model.provider.isEmpty && !model.busy, "clear resets the shared translation state")
         try await liveTests()
+        try await captionTests()
     }
 
     @MainActor static func liveTests() async throws {
@@ -112,21 +113,108 @@ import CoreML
         try await Task.sleep(for: .milliseconds(260))
         try check(model.output.isEmpty && !model.updating && service.offlineCalls == 3, "clear cancels a pending preview")
         model.swapLanguages()
-        let system = model.audio.captionSink(for: .enToZh)
-        let mic = model.audio.captionSink(for: .zhToEn)
-        system("Take a look", false, 1)
-        mic("看一下", false, 1)
+        let system = model.audio.captionSink(for: .system)
+        let mic = model.audio.captionSink(for: .microphone)
+        system("Take a look", false, 1, .enToZh)
+        mic("看一下", false, 1, .zhToEn)
         try await Task.sleep(for: .milliseconds(180))
         try check(model.audio.systemPreview == "LOCAL: Take a look" && model.audio.micPreview == "LOCAL: 看一下" &&
                   model.audio.lines.isEmpty && service.calls.isEmpty && engine.usage == Usage(), "two independent drafts never use cloud or enter history")
         model.audio.stop()
-        mic("旧稿", false, 2)
+        mic("旧稿", false, 2, .zhToEn)
         try check(model.audio.systemPreview.isEmpty && model.audio.micDraft.isEmpty && model.audio.micPreview.isEmpty, "stopping clears drafts and ignores late results")
         model.input = "Measure impedance."
         model.translate()
         while model.busy { await Task.yield() }
         try await Task.sleep(for: .milliseconds(260))
         try check(service.calls.count == 1 && model.output == "测量阻抗。" && model.provider == "Qwen-MT-Flash", "explicit submit wins over pending preview with one fixture request")
+    }
+
+    @MainActor static func captionTests() async throws {
+        let prefs = MemoryPreferences(), service = FixtureService()
+        let engine = service.engine(prefs)
+        engine.professional = false
+        let audio = AudioController(engine: engine, preferences: prefs)
+        try check(audio.systemLanguage == .automatic && audio.micLanguage == .automatic &&
+                  !audio.running && !audio.speakSystemTranslations, "both inputs default to automatic with capture and playback off")
+        audio.systemLanguage = .chinese
+        audio.micLanguage = .english
+        let restored = AudioController(engine: engine, preferences: prefs)
+        try check(restored.systemLanguage.directions == [.zhToEn] && restored.micLanguage.directions == [.enToZh],
+                  "fixed directions persist independently of the physical source")
+        audio.systemLanguage = .automatic
+        audio.micLanguage = .automatic
+
+        let system = audio.captionSink(for: .system), mic = audio.captionSink(for: .microphone)
+        system("系统消息", false, 1, .zhToEn)
+        mic("来自麦克风", false, 1, .zhToEn)
+        try await Task.sleep(for: .milliseconds(200))
+        try check(audio.systemPreview == "LOCAL: 系统消息" && audio.micPreview == "LOCAL: 来自麦克风",
+                  "simultaneous same-language previews use separate workers")
+        system("System message", false, 1.2, .enToZh)
+        try check(audio.systemDirection == .enToZh && audio.systemPreview.isEmpty &&
+                  audio.micDirection == .zhToEn && audio.micPreview == "LOCAL: 来自麦克风",
+                  "switching one draft's direction clears only its old translation")
+        system("系统消息", true, 2, .zhToEn)
+        mic("来自麦克风", true, 2, .zhToEn)
+        system("duplicate", true, 2, .enToZh)
+        mic("Hello", true, 4, .enToZh)
+        system("All done", true, 4, .enToZh)
+        try await Task.sleep(for: .milliseconds(100))
+        try check(audio.lines.map(\.input) == [.system, .microphone, .microphone, .system] &&
+                  audio.lines.map(\.direction) == [.zhToEn, .zhToEn, .enToZh, .enToZh] &&
+                  audio.lines.allSatisfy { $0.translated == "LOCAL: " + $0.source },
+                  "finals share timestamps across inputs but never alias sources or repeat")
+        audio.stop()
+        system("Old recording", true, 5, .enToZh)
+        try check(audio.lines.count == 4 && audio.systemDirection == nil && audio.micDirection == nil,
+                  "stop discards stale finals and both draft directions")
+
+        func candidate(_ direction: Direction, _ text: String, _ start: Double, _ end: Double, _ score: Double?) -> SpeechCandidate {
+            SpeechCandidate(direction: direction, text: text, final: score != nil, start: start, end: end, confidence: score)
+        }
+        var drafts = [String](), finals = [String](), directions = [Direction]()
+        let selector = CaptionSelector { text, final, _, direction in
+            if final { finals.append(text); directions.append(direction) } else { drafts.append(text) }
+        }
+        selector.receive(candidate(.enToZh, "seems", 0, 0.3, nil))
+        selector.receive(candidate(.zhToEn, "请检查", 0, 0.6, nil))
+        selector.receive(candidate(.enToZh, "seems DND", 0, 0.9, nil))
+        try check(drafts == ["请检查"], "an early speculative English word cannot displace a Mandarin draft")
+        selector.receive(candidate(.enToZh, "seems DND", 0, 1.8, 0.34))
+        selector.receive(candidate(.zhToEn, "请检查", 0.1, 1.9, 0.9))
+        selector.receive(candidate(.enToZh, "late", 0, 2.1, 0.9))
+        selector.receive(candidate(.zhToEn, "Check it", 3, 4.8, 0.97))
+        selector.receive(candidate(.enToZh, "Check it.", 3.1, 5, 0.92))
+        try check(finals == ["请检查", "Check it."] && directions == [.zhToEn, .enToZh],
+                  "opposite arrival orders and a late overlapping candidate yield one winner per utterance")
+        selector.receive(candidate(.zhToEn, "谢谢", 6, 7, 0.97))
+        let canceled = CaptionSelector { text, _, _, _ in finals.append(text) }
+        canceled.receive(candidate(.enToZh, "Pending", 0, 0.5, nil))
+        canceled.receive(candidate(.enToZh, "Pending", 0, 1, 0.8))
+        canceled.stop()
+        canceled.receive(candidate(.zhToEn, "已取消", 0, 1, 1))
+        try await Task.sleep(for: .milliseconds(770))
+        try check(finals == ["请检查", "Check it.", "谢谢"] && directions.last == .zhToEn && drafts == ["请检查"],
+                  "a lone final resolves after a bounded wait and canceled timers emit nothing")
+        selector.stop()
+        var zh = candidate(.zhToEn, "请检查 API有memoryly", 0, 4, 0.88)
+        var en = candidate(.enToZh, "change AP I your memory leak", 0, 4, 0.49)
+        func token(_ text: String, _ at: Double) -> CaptionToken {
+            CaptionToken(text: text, start: at, end: at + 1, confidence: 0.8)
+        }
+        zh.tokens = [token("请检查", 0), token(" API", 1), token("有", 2), token("memoryly", 3)]
+        en.tokens = [token("change ", 0), token("AP I ", 1), token("your memory leak", 3)]
+        let combined = CaptionSelector.choose(en, zh)
+        try check(combined.text == "请检查 API 有 memory leak" && combined.translationDirection == .zhToEn,
+                  "aligned English words repair an embedded term without overwriting Chinese or acronyms")
+        try check(candidate(.zhToEn, "Please measure the 电压 before we start.", 0, 3, 0.9).translationDirection == .enToZh &&
+                  candidate(.zhToEn, "请检查 reference electrode 的电压", 0, 3, 0.9).translationDirection == .zhToEn,
+                  "the sentence frame determines the direction for mixed speech")
+        engine.professional = true
+        let corrected = try await engine.preview("Please check 工作惦及 before the test.", direction: .enToZh, spoken: true)
+        try check(corrected.text.contains("工作电极") && service.calls.isEmpty,
+                  "offline spoken term correction also covers Chinese inside English")
     }
 
     @MainActor static func engineTests() async throws {

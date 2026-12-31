@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p .build/ModuleCache dist
 xcrun swiftc -swift-version 5 -target arm64-apple-macos26.0 -module-cache-path "$PWD/.build/ModuleCache" -parse-as-library \
-    Sources/Translator/{Core,Terminology,Engine,LiveTranslation,Audio,TextCapture,BrowserBridge,Diagnostics,Model}.swift Tests/{Fixtures,OfflineCorpus,ProfessionalEvaluation}.swift -o .build/professional-evaluation
+    Sources/Translator/{Core,Terminology,Engine,LiveTranslation,CaptionRecognition,Audio,TextCapture,BrowserBridge,Diagnostics,Model}.swift Tests/{Fixtures,OfflineCorpus,ProfessionalEvaluation}.swift -o .build/professional-evaluation
 python3 -u - <<'PY' | tee dist/professional-evaluation.md
 import subprocess, sys
 try:

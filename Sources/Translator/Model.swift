@@ -65,9 +65,9 @@ enum DictationState { case idle, preparing, listening, finishing }
     var show: (() -> Void)?
     var showOverlay: (() -> Void)?
     var showQuick: (() -> Void)?
-    init(engine: Engine) {
+    init(engine: Engine, captionPreferences: TranslationPreferences? = nil) {
         self.engine = engine
-        audio = AudioController(engine: engine)
+        audio = AudioController(engine: engine, preferences: captionPreferences)
         browser = BrowserBridge(engine: engine)
     }
     func toggleSettings() { tab = tab == .settings ? previousMode : .settings }
@@ -128,7 +128,7 @@ enum DictationState { case idle, preparing, listening, finishing }
                 let result = try await engine.translate(text, direction: dir)
                 guard !Task.isCancelled else { return }
                 output = result.text
-                provider = result.provider.replacingOccurrences(of: "（离线模式）", with: "")
+                provider = result.displayProvider
             } catch {
                 guard !Task.isCancelled else { return }
                 status = error.localizedDescription

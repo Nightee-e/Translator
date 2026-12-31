@@ -36,6 +36,7 @@ enum Keychain {
 struct TranslationResult: Sendable {
     let text: String
     let provider: String
+    var displayProvider: String { provider.replacingOccurrences(of: "（离线模式）", with: "") }
 }
 final class NoRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
@@ -157,7 +158,8 @@ extension Direction {
                        enhance: Bool, reason: String?) async throws -> TranslationResult {
         let glossary = enhance ? parseTerms(termText, direction: direction) : []
         try Task.checkCancellation()
-        let localText = spoken && enhance && direction == .zhToEn ? SpokenTerms.shared.corrected(text) : text
+        let hasChinese = direction == .zhToEn || text.range(of: #"\p{Han}"#, options: .regularExpression) != nil
+        let localText = spoken && enhance && hasChinese ? SpokenTerms.shared.corrected(text) : text
         let correction = localText == text ? "" : " · 同音校对"
         let offlineKey = CacheKey(text: localText, direction: direction, provider: enhance ? "apple-terms" : "apple", terms: enhance ? glossary : [])
         if let reason, let cached = cache.get(offlineKey) {

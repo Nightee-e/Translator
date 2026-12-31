@@ -1,11 +1,22 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+mode=""
+suffix=""
+for opt in "$@"; do
+    case "$opt" in
+        --short-gap) suffix="-short-gap" ;;
+        --auto|--reverse|--mixed)
+            if [[ -n "$mode" ]]; then echo "Choose one of --auto, --reverse or --mixed" >&2; exit 2; fi
+            mode="-${opt#--}" ;;
+        *) echo "Unknown option: $opt" >&2; exit 2 ;;
+    esac
+done
+report="dist/caption$mode$suffix.md"
+if [[ -z "$mode$suffix" ]]; then report=dist/caption-latency.md; fi
 mkdir -p .build/ModuleCache dist
 xcrun swiftc -swift-version 5 -target arm64-apple-macos26.0 -module-cache-path "$PWD/.build/ModuleCache" -parse-as-library \
-    Sources/Translator/{Core,Terminology,Engine,LiveTranslation,Audio}.swift Tests/{Fixtures,SpeechClip,CaptionLatency}.swift -o .build/caption-latency
-report=dist/caption-latency.md
-if [[ "${1:-}" == "--short-gap" ]]; then report=dist/caption-short-gap.md; fi
+    Sources/Translator/{Core,Terminology,Engine,LiveTranslation,CaptionRecognition,Audio}.swift Tests/{Fixtures,SpeechClip,CaptionLatency}.swift -o .build/caption-latency
 python3 -u - "$@" <<'PY' | tee "$report"
 import subprocess, sys, tempfile, os
 with tempfile.TemporaryDirectory() as tmp:

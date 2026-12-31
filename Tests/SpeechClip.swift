@@ -50,3 +50,28 @@ struct SpeechClip {
         return b
     }
 }
+
+extension SpeechClip {
+    // Join two monolingual system voices with a short in-sentence gap.
+    init(_ parts: [String], _ expected: String, _ chineseFirst: Bool) throws {
+        let segments = try parts.enumerated().map { i, part in
+            try SpeechClip(part, "", (i.isMultiple(of: 2) == chineseFirst) ? "Tingting" : "Samantha")
+        }
+        guard let head = segments.first, segments.allSatisfy({ $0.format == head.format }) else {
+            throw CoreError.message("合成片段格式不匹配")
+        }
+        var joined = [Float]()
+        for clip in segments {
+            let start = max(0, (clip.beginning - 2) * clip.frames)
+            let end = min(clip.samples.count, (clip.ending + 3) * clip.frames)
+            joined.append(contentsOf: clip.samples[start..<end])
+        }
+        self.text = parts.joined(separator: " ")
+        self.expected = expected
+        format = head.format
+        samples = joined
+        frames = head.frames
+        beginning = joined.firstIndex(where: { abs($0) > 0.01 })! / head.frames
+        ending = joined.lastIndex(where: { abs($0) > 0.01 })! / head.frames
+    }
+}

@@ -8,11 +8,26 @@ struct AudioView: View {
         !audio.lines.isEmpty || !audio.systemDraft.isEmpty || !audio.micDraft.isEmpty
     }
     private var description: String {
-        switch audio.mode {
-        case .system: "将系统中的英语翻译为简体中文"
-        case .microphone: "将麦克风中的中文翻译为英语"
-        case .dual: "系统音频英译中，麦克风中译英"
+        if audio.mode == .dual { return "两路分别识别，同时显示原文和译文" }
+        let language = audio.mode == .system ? audio.systemLanguage : audio.micLanguage
+        switch language {
+        case .automatic: return "自动识别中文和英语"
+        case .english: return "听英语，显示英文原文和中文译文"
+        case .chinese: return "听中文，显示中文原文和英文译文"
         }
+    }
+
+    private func languagePicker(_ input: CaptionSource, selection: Binding<CaptionLanguage>) -> some View {
+        HStack(spacing: 6) {
+            Label(input.rawValue, systemImage: input.symbol).foregroundStyle(.secondary)
+            Picker(input.rawValue + "识别语言", selection: selection) {
+                ForEach(CaptionLanguage.allCases, id: \.self) { Text($0.label).tag($0) }
+            }
+            .labelsHidden().pickerStyle(.menu).fixedSize()
+            .accessibilityLabel(input.rawValue + "识别语言")
+        }
+        .disabled(active)
+        .help(active ? "停止采集后可更改语言" : "中英混说时选自动识别，按整句的主要语言翻译。固定方向只用一个语音模型。")
     }
 
     var body: some View {
@@ -21,7 +36,7 @@ struct AudioView: View {
                 Picker("字幕来源", selection: $audio.mode) {
                     Text("系统音频").tag(AudioMode.system)
                     Text("麦克风").tag(AudioMode.microphone)
-                    Text("双向").tag(AudioMode.dual)
+                    Text("同时采集").tag(AudioMode.dual)
                 }
                 .pickerStyle(.segmented).labelsHidden().fixedSize().disabled(active)
                 Spacer()
@@ -46,23 +61,33 @@ struct AudioView: View {
                 Button("悬浮字幕", systemImage: "macwindow") { model.showOverlay?() }
                     .buttonStyle(.borderless)
             }.padding(.horizontal, 6)
-            Group {
-                if hasCaptions { transcript }
-                else {
-                    VStack(spacing: 10) {
-                        Image(systemName: "waveform").font(.system(size: 36, weight: .medium))
-                            .foregroundStyle(Color.accentColor).padding(.bottom, 4)
-                        Text(audio.running ? "正在聆听…" : description)
-                            .font(.title3.weight(.semibold))
-                        if audio.mode != .microphone, let app = audio.availableApps.first(where: { $0.id == audio.selectedApp }) {
-                            Text(app.name).foregroundStyle(.secondary)
-                        }
-                        Text("仅在开始后采集，不保存录音，不回传译音。")
-                            .foregroundStyle(.secondary)
-                    }.multilineTextAlignment(.center).padding(16)
+            VStack(spacing: 0) {
+                HStack(spacing: 14) {
+                    if audio.mode != .microphone { languagePicker(.system, selection: $audio.systemLanguage) }
+                    if audio.mode == .dual { Divider().frame(height: 16) }
+                    if audio.mode != .system { languagePicker(.microphone, selection: $audio.micLanguage) }
+                    Spacer(minLength: 0)
                 }
+                .padding(.horizontal, 16).padding(.vertical, 10)
+                Divider().padding(.horizontal, 16)
+                Group {
+                    if hasCaptions { transcript }
+                    else {
+                        VStack(spacing: 10) {
+                            Image(systemName: "waveform").font(.system(size: 36, weight: .medium))
+                                .foregroundStyle(Color.accentColor).padding(.bottom, 4)
+                            Text(audio.running ? "正在聆听…" : description)
+                                .font(.title3.weight(.semibold))
+                            if audio.mode != .microphone, let app = audio.availableApps.first(where: { $0.id == audio.selectedApp }) {
+                                Text(app.name).foregroundStyle(.secondary)
+                            }
+                            Text("仅在开始后采集，不保存录音，不回传译音。")
+                                .foregroundStyle(.secondary)
+                        }.multilineTextAlignment(.center).padding(16)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .readingSurface()
             HStack {
                 Circle().fill(audio.running ? Color.green : (audio.preparing ? Color.orange : Color.secondary))
@@ -91,9 +116,10 @@ struct AudioView: View {
                     ForEach(audio.lines) { line in
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
-                                let system = line.direction == .enToZh
-                                Label(system ? "系统音频" : "麦克风", systemImage: system ? "speaker.wave.2" : "mic")
+                                let system = line.input == .system
+                                Label(line.input.rawValue, systemImage: line.input.symbol)
                                     .foregroundStyle(system ? Color.accentColor : Color.orange)
+                                Text(line.direction.rawValue).foregroundStyle(.secondary)
                                 Spacer()
                                 Text(line.provider).foregroundStyle(.secondary)
                             }.font(.caption)
@@ -103,7 +129,9 @@ struct AudioView: View {
                         }
                         Divider()
                     }
-                    CaptionDrafts(audio: audio)
+                    ForEach(CaptionSource.allCases, id: \.self) { input in
+                        CaptionDraft(audio: audio, input: input)
+                    }
                     Color.clear.frame(height: 1).id("end")
                 }.padding(20)
             }
@@ -118,18 +146,19 @@ struct AudioView: View {
     }
 }
 
-private struct CaptionDrafts: View {
+private struct CaptionDraft: View {
     @ObservedObject var audio: AudioController
+    let input: CaptionSource
 
     var body: some View {
-        draft("系统音频", source: audio.systemDraft, preview: audio.systemPreview)
-        draft("麦克风", source: audio.micDraft, preview: audio.micPreview)
-    }
-
-    @ViewBuilder private func draft(_ label: String, source: String, preview: String) -> some View {
+        let system = input == .system
+        let source = system ? audio.systemDraft : audio.micDraft
+        let preview = system ? audio.systemPreview : audio.micPreview
+        let direction = system ? audio.systemDirection : audio.micDirection
         if !source.isEmpty {
             VStack(alignment: .leading, spacing: 5) {
-                Text(label + " · 离线预览").font(.caption).foregroundStyle(.secondary)
+                Text([input.rawValue, direction?.rawValue, "离线预览"].compactMap { $0 }.joined(separator: " · "))
+                    .font(.caption).foregroundStyle(.secondary)
                 Text(source).foregroundStyle(.secondary)
                 if !preview.isEmpty {
                     Text(preview).font(.system(size: 18, weight: .medium))
@@ -145,14 +174,21 @@ struct OverlayView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 8) {
-                if let latest = audio.lines.last {
-                    Text(latest.source).font(.system(size: 15)).foregroundStyle(.secondary)
-                    Text(latest.translated.isEmpty ? "翻译中…" : latest.translated)
-                        .font(.system(size: 21, weight: .semibold)).textSelection(.enabled)
-                } else {
+                if audio.lines.isEmpty && audio.systemDraft.isEmpty && audio.micDraft.isEmpty {
                     Label(audio.status, systemImage: "waveform").foregroundStyle(.secondary)
                 }
-                CaptionDrafts(audio: audio)
+                ForEach(CaptionSource.allCases, id: \.self) { input in
+                    let hasDraft = input == .system ? !audio.systemDraft.isEmpty : !audio.micDraft.isEmpty
+                    if hasDraft {
+                        CaptionDraft(audio: audio, input: input)
+                    } else if let latest = audio.lines.last(where: { $0.input == input }) {
+                        Label(input.rawValue + " · " + latest.direction.rawValue, systemImage: input.symbol)
+                            .font(.caption).foregroundStyle(.secondary)
+                        Text(latest.source).font(.system(size: 15)).foregroundStyle(.secondary)
+                        Text(latest.translated.isEmpty ? "翻译中…" : latest.translated)
+                            .font(.system(size: 21, weight: .semibold)).textSelection(.enabled)
+                    }
+                }
             }.padding(18).frame(maxWidth: .infinity, alignment: .leading)
         }
         .defaultScrollAnchor(.bottom, for: .sizeChanges)

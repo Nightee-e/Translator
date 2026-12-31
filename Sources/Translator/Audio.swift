@@ -190,18 +190,20 @@ enum LocalRecognizer {
     case speech(SpeechTranscriber)
     case dictation(DictationTranscriber)
 
-    static func select(_ direction: Direction) async -> LocalRecognizer? {
+    static func select(_ direction: Direction, confidence: Bool = false) async -> LocalRecognizer? {
         let locale = Locale(identifier: direction.sourceLocale)
         if direction == .enToZh,
            let equivalent = await DictationTranscriber.supportedLocale(equivalentTo: locale),
            await DictationTranscriber.installedLocales.contains(equivalent) {
             return .dictation(DictationTranscriber(locale: equivalent, contentHints: [],
                 transcriptionOptions: [.punctuation], reportingOptions: [.volatileResults, .frequentFinalization],
-                attributeOptions: [.audioTimeRange]))
+                attributeOptions: confidence ? [.audioTimeRange, .transcriptionConfidence] : [.audioTimeRange]))
         }
         guard SpeechTranscriber.isAvailable,
               let equivalent = await SpeechTranscriber.supportedLocale(equivalentTo: locale) else { return nil }
-        return .speech(SpeechTranscriber(locale: equivalent, preset: .timeIndexedProgressiveTranscription))
+        var preset = SpeechTranscriber.Preset.timeIndexedProgressiveTranscription
+        if confidence { preset.attributeOptions.insert(.transcriptionConfidence) }
+        return .speech(SpeechTranscriber(locale: equivalent, preset: preset))
     }
 
     var module: any SpeechModule {
@@ -218,17 +220,17 @@ enum LocalRecognizer {
         }
     }
 
-    @MainActor func listen(_ send: (String, Bool, CMTimeRange) -> Void) async throws {
+    @MainActor func listen(_ send: (AttributedString, Bool, CMTimeRange) -> Void) async throws {
         switch self {
         case .speech(let value):
             for try await item in value.results {
                 try Task.checkCancellation()
-                send(String(item.text.characters), item.isFinal, item.range)
+                send(item.text, item.isFinal, item.range)
             }
         case .dictation(let value):
             for try await item in value.results {
                 try Task.checkCancellation()
-                send(String(item.text.characters), item.isFinal, item.range)
+                send(item.text, item.isFinal, item.range)
             }
         }
     }
@@ -249,7 +251,14 @@ enum LocalRecognizer {
     private var results: Task<Void, Never>?
     func prepare(direction: Direction, hints: [String] = [], allowDownload: Bool = true,
                  onResult: @escaping (String, Bool, Double) -> Void, onError: @escaping (String) -> Void) async throws -> SpeechInput {
-        guard let recognizer = await LocalRecognizer.select(direction) else {
+        try await prepareResults(direction: direction, hints: hints, allowDownload: allowDownload, confidence: false,
+                                 onResult: { onResult($0.text, $0.final, $0.end) }, onError: onError)
+    }
+
+    func prepareResults(direction: Direction, hints: [String], allowDownload: Bool, confidence: Bool,
+                        onResult: @escaping (SpeechCandidate) -> Void,
+                        onError: @escaping (String) -> Void) async throws -> SpeechInput {
+        guard let recognizer = await LocalRecognizer.select(direction, confidence: confidence) else {
             throw CoreError.message("本机 SpeechAnalyzer 不支持 \(direction.sourceLocale)")
         }
         let module = recognizer.module
@@ -290,12 +299,33 @@ enum LocalRecognizer {
         input = feeder; analyzer = a
         results = Task { @MainActor [weak self] in
             do {
-                try await recognizer.listen { raw, final, range in
+                try await recognizer.listen { attributed, final, range in
                     guard let self else { return }
+                    let raw = String(attributed.characters)
                     let text = final ? Self.cleanFinal(raw) : raw
                     if final { self.pendingDraft = false }
                     else if raw.rangeOfCharacter(from: .alphanumerics) != nil { self.pendingDraft = true }
-                    onResult(text, final, CMTimeRangeGetEnd(range).seconds)
+                    var start = range.start.seconds
+                    var end = CMTimeRangeGetEnd(range).seconds
+                    var score: Double?
+                    var tokens = [CaptionToken]()
+                    if confidence && final {
+                        tokens = attributed.runs.map { run in
+                            CaptionToken(text: String(attributed[run.range].characters),
+                                         start: run.audioTimeRange?.start.seconds ?? .nan,
+                                         end: run.audioTimeRange.map { CMTimeRangeGetEnd($0).seconds } ?? .nan,
+                                         confidence: run.transcriptionConfidence)
+                        }
+                        let scores = tokens.compactMap(\.confidence).filter(\.isFinite)
+                        if !scores.isEmpty { score = scores.reduce(0, +) / Double(scores.count) }
+                        if let first = tokens.first(where: { $0.start.isFinite }),
+                           let last = tokens.last(where: { $0.end.isFinite }), last.end > first.start {
+                            start = first.start
+                            end = last.end
+                        }
+                    }
+                    onResult(SpeechCandidate(direction: direction, text: text, final: final,
+                                             start: start, end: end, confidence: score, tokens: tokens))
                 }
             } catch is CancellationError {} catch { if !Task.isCancelled { onError(error.localizedDescription) } }
         }
@@ -336,16 +366,17 @@ struct CaptureApp: Identifiable, Hashable {
     let name: String
 }
 enum AudioMode: String, CaseIterable {
-    case system = "系统音频 · 英译中"
-    case microphone = "麦克风 · 中译英"
-    case dual = "双向字幕"
+    case system = "系统音频"
+    case microphone = "麦克风"
+    case dual = "同时采集"
 }
 struct Caption: Identifiable {
     let id = UUID()
-    var source: String
+    let input: CaptionSource
+    let source: String
     var translated = ""
     var provider = ""
-    var direction: Direction
+    let direction: Direction
 }
 private final class PlaybackDelegate: NSObject, AVSpeechSynthesizerDelegate {
     let ended: () -> Void
@@ -355,6 +386,14 @@ private final class PlaybackDelegate: NSObject, AVSpeechSynthesizerDelegate {
 }
 @MainActor final class AudioController: ObservableObject {
     @Published var mode: AudioMode = .system
+    @Published var systemLanguage: CaptionLanguage {
+        didSet { preferences?.set(systemLanguage.rawValue, forKey: "captionSystemLanguage") }
+    }
+    @Published var micLanguage: CaptionLanguage {
+        didSet { preferences?.set(micLanguage.rawValue, forKey: "captionMicLanguage") }
+    }
+    @Published private(set) var systemDirection: Direction?
+    @Published private(set) var micDirection: Direction?
     @Published var voiceProcessing = true
     @Published var speakSystemTranslations = false
     @Published var selectedApp = ""
@@ -373,8 +412,8 @@ private final class PlaybackDelegate: NSObject, AVSpeechSynthesizerDelegate {
     @Published private(set) var lines: [Caption] = []
     private var system: SystemCapture?
     private var mic: MicCapture?
-    private var systemLane: SpeechLane?
-    private var micLane: SpeechLane?
+    private var systemLane: CaptionLane?
+    private var micLane: CaptionLane?
     private var startTask: Task<Void, Never>?
     private var work: Task<Void, Never>?
     private var pending: [UUID] = []
@@ -383,9 +422,13 @@ private final class PlaybackDelegate: NSObject, AVSpeechSynthesizerDelegate {
     private let engine: Engine
     private let voice = AVSpeechSynthesizer()
     private var voiceDelegate: PlaybackDelegate?
-    private var systemFeed: SpeechInput?
+    private var systemFeed: CaptionFeed?
     private var generation = UUID()
-    init(engine: Engine) {
+    private let preferences: TranslationPreferences?
+    init(engine: Engine, preferences: TranslationPreferences? = nil) {
+        self.preferences = preferences
+        systemLanguage = CaptionLanguage(rawValue: preferences?.string(forKey: "captionSystemLanguage") ?? "") ?? .automatic
+        micLanguage = CaptionLanguage(rawValue: preferences?.string(forKey: "captionMicLanguage") ?? "") ?? .automatic
         self.engine = engine
         let delegate = PlaybackDelegate { [weak self] in
             Task { @MainActor in self?.systemFeed?.setMuted(false) }
@@ -414,6 +457,7 @@ private final class PlaybackDelegate: NSObject, AVSpeechSynthesizerDelegate {
         guard !running, !preparing, !stopping else { return }
         generation = UUID(); let gen = generation
         let chosen = mode, aec = voiceProcessing, bundleID = selectedApp
+        let systemLanguage = self.systemLanguage, micLanguage = self.micLanguage
         preparing = true; status = "准备本地语言模型（首次可能下载）"
         lines = []; pending = []; clearDrafts()
         systemGate = FinalSegmentGate(); micGate = FinalSegmentGate()
@@ -421,16 +465,18 @@ private final class PlaybackDelegate: NSObject, AVSpeechSynthesizerDelegate {
             guard let self else { return }
             do {
                 if chosen != .microphone {
-                    let lane = SpeechLane(); self.systemLane = lane
-                    let feed = try await lane.prepare(direction: .enToZh, hints: self.engine.speechHints(for: .enToZh), onResult: self.captionSink(for: .enToZh), onError: { [weak self] e in self?.fail(e, gen: gen) })
+                    let lane = CaptionLane(); self.systemLane = lane
+                    let feed = try await lane.prepare(language: systemLanguage, engine: self.engine,
+                        onResult: self.captionSink(for: .system), onError: { [weak self] e in self?.fail(e, gen: gen) })
                     try Task.checkCancellation()
                     self.systemFeed = feed
                     let capture = SystemCapture(onBuffer: { feed.send($0) }, onError: { [weak self] e in Task { @MainActor in self?.fail(e, gen: gen) } })
                     self.system = capture; try await capture.start(bundleID: bundleID)
                 }
                 if chosen != .system {
-                    let lane = SpeechLane(); self.micLane = lane
-                    let feed = try await lane.prepare(direction: .zhToEn, hints: self.engine.speechHints(for: .zhToEn), onResult: self.captionSink(for: .zhToEn), onError: { [weak self] e in self?.fail(e, gen: gen) })
+                    let lane = CaptionLane(); self.micLane = lane
+                    let feed = try await lane.prepare(language: micLanguage, engine: self.engine,
+                        onResult: self.captionSink(for: .microphone), onError: { [weak self] e in self?.fail(e, gen: gen) })
                     try Task.checkCancellation()
                     let capture = MicCapture(); self.mic = capture
                     try await capture.start(useVoiceProcessing: aec, onBuffer: { feed.send($0) }, onError: { [weak self] message in Task { @MainActor in self?.fail(message, gen: gen) } })
@@ -469,44 +515,49 @@ private final class PlaybackDelegate: NSObject, AVSpeechSynthesizerDelegate {
     }
     // Bind a lane to the current capture generation. Also used by the
     // silent fixture runner, which never starts a microphone or output device.
-    func captionSink(for direction: Direction) -> (String, Bool, Double) -> Void {
+    func captionSink(for input: CaptionSource) -> CaptionSink {
         let gen = generation
-        return { [weak self] text, final, end in
-            self?.receive(text, final, end, direction: direction, gen: gen)
+        return { [weak self] text, final, end, direction in
+            self?.receive(text, final, end, input: input, direction: direction, gen: gen)
         }
     }
     private func clearDrafts() {
+        systemDirection = nil; micDirection = nil
         systemWorker.cancel()
         micWorker.cancel()
         systemDraft = ""; systemPreview = ""
         micDraft = ""; micPreview = ""
     }
 
-    private func updateDraft(_ text: String, direction: Direction, gen: UUID) {
-        let system = direction == .enToZh
+    private func updateDraft(_ text: String, input: CaptionSource, direction: Direction, gen: UUID) {
+        let system = input == .system
         let worker = system ? systemWorker : micWorker
         let previous = system ? systemDraft : micDraft
-        guard previous != text else { return }
+        let changed = (system ? systemDirection : micDirection) != direction
+        guard changed || previous != text else { return }
+        if changed { worker.cancel() }
+        if system { systemDirection = text.isEmpty ? nil : direction }
+        else { micDirection = text.isEmpty ? nil : direction }
         if system { systemDraft = text } else { micDraft = text }
-        if text.isEmpty || !text.hasPrefix(previous) {
+        if changed || text.isEmpty || !text.hasPrefix(previous) {
             if system { systemPreview = "" } else { micPreview = "" }
         }
         guard text.rangeOfCharacter(from: .alphanumerics) != nil else { worker.cancel(); return }
         worker.submit(text, direction: direction, spoken: true, engine: engine) { [weak self] result in
             guard let self, self.generation == gen, case .success(let value) = result else { return }
-            if system, self.systemDraft.hasPrefix(text) { self.systemPreview = value.text }
-            if !system, self.micDraft.hasPrefix(text) { self.micPreview = value.text }
+            if system, self.systemDirection == direction, self.systemDraft.hasPrefix(text) { self.systemPreview = value.text }
+            if !system, self.micDirection == direction, self.micDraft.hasPrefix(text) { self.micPreview = value.text }
         }
     }
 
-    private func receive(_ text: String, _ final: Bool, _ end: Double, direction: Direction, gen: UUID) {
+    private func receive(_ text: String, _ final: Bool, _ end: Double, input: CaptionSource, direction: Direction, gen: UUID) {
         guard gen == generation else { return }
-        let gate = direction == .enToZh ? systemGate : micGate
+        let gate = input == .system ? systemGate : micGate
         guard gate.isNew(end: end) else { return }
-        updateDraft(final ? "" : text, direction: direction, gen: gen)
+        updateDraft(final ? "" : text, input: input, direction: direction, gen: gen)
         guard final else { return }
-        guard direction == .enToZh ? systemGate.accept(text: text, final: final, end: end) : micGate.accept(text: text, final: final, end: end) else { return }
-        let line = Caption(source: text, direction: direction)
+        guard input == .system ? systemGate.accept(text: text, final: final, end: end) : micGate.accept(text: text, final: final, end: end) else { return }
+        let line = Caption(input: input, source: text, direction: direction)
         lines.append(line)
         if lines.count > 100 { lines.removeFirst(lines.count - 100) }
         if pending.count >= 30 {
@@ -522,11 +573,11 @@ private final class PlaybackDelegate: NSObject, AVSpeechSynthesizerDelegate {
                 do {
                     let result = try await engine.translate(line.source, direction: line.direction, spoken: true)
                     guard gen == generation, !Task.isCancelled else { break }
-                    if let index = lines.firstIndex(where: { $0.id == id }) { lines[index].translated = result.text; lines[index].provider = result.provider }
+                    if let index = lines.firstIndex(where: { $0.id == id }) { lines[index].translated = result.text; lines[index].provider = result.displayProvider }
                     // Only one-way system playback while the microphone is inactive.
                     // The same-process digital stream is excluded by ScreenCaptureKit.
                     // Skip if the voice is busy rather than building unbounded delayed playback.
-                    if running, mode == .system, speakSystemTranslations, !voice.isSpeaking {
+                    if running, line.input == .system, mode == .system, speakSystemTranslations, !voice.isSpeaking {
                         let utterance = AVSpeechUtterance(string: result.text)
                         utterance.voice = AVSpeechSynthesisVoice(language: line.direction.targetLocale)
                         // Some system synthesizers may render in a helper process.

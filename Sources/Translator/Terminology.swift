@@ -266,7 +266,7 @@ struct TermPlan {
     }
 }
 
-/// Only final offline Mandarin captions are eligible. Keep the displayed
+/// Only correct spoken Chinese terms for offline translation, including in mixed speech. Keep the displayed
 /// transcript intact. Require the same first two characters and identical
 /// pronunciation including tones across the complete technical term.
 struct SpokenTerms {
