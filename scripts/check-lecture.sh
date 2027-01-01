@@ -2,8 +2,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p .build/ModuleCache
-xcrun swiftc -swift-version 5 -target arm64-apple-macos26.0 -module-cache-path "$PWD/.build/ModuleCache" -parse-as-library \
-    Sources/Translator/{Core,Terminology,Engine,LiveTranslation,CaptionRecognition,MicrophoneProcessor,Audio}.swift Tests/{Fixtures,SpeechClip,Lecture}.swift -o .build/lecture
+xcrun swiftc -D CAPTION_BENCH -swift-version 5 -target arm64-apple-macos26.0 -module-cache-path "$PWD/.build/ModuleCache" -parse-as-library \
+    Sources/Translator/{Core,Terminology,Engine,LiveTranslation,CaptionRecognition,OfflineASR,MicrophoneProcessor,Audio}.swift Tests/{Fixtures,SpeechClip,Lecture}.swift -o .build/lecture
 python3 -u - "$@" <<'PY'
 import os, subprocess, sys, tempfile
 with tempfile.TemporaryDirectory() as tmp:

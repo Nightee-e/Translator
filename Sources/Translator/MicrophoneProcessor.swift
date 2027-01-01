@@ -16,6 +16,10 @@ struct MicrophoneProcessor {
     private var initialized = false
     private var speaking = false
     private var silent = 0.0
+    // A speculative endpoint for the auxiliary recognizer. It must never
+    // cause Apple to finalize or change the samples delivered to it.
+    private(set) var reviewSpan: (start: Double, end: Double)?
+    private var streamTime = 0.0
     private var quietSum = 0.0, quietPower = 0.0
     private var voiced = 0.0, quiet = 0.0, elapsed = 0.0
 
@@ -33,6 +37,7 @@ struct MicrophoneProcessor {
 
     /// Return the position in this buffer of the latest requested boundary.
     mutating func process(_ pcm: UnsafeMutableBufferPointer<Int16>) -> Int? {
+        reviewSpan = nil
         var boundary: Int?
         for i in pcm.indices {
             let input = Double(pcm[i]) / 32768
@@ -109,7 +114,11 @@ struct MicrophoneProcessor {
             gain += (max(0.5, desired) - gain) * min(1, dt / (desired < gain ? 0.035 : 0.4))
         }
 
+        streamTime += dt
         if voiced > 0 { elapsed += dt }
+        if quiet >= 0.13 && quiet - dt < 0.13 && voiced >= 0.40 && elapsed >= 0.68 {
+            reviewSpan = (streamTime - elapsed, streamTime - quiet)
+        }
         if resumed { return true }
         // Short pauses within a sentence are common. Prefer an actual gap
         // near a long segment's end over chopping at a fixed interval.

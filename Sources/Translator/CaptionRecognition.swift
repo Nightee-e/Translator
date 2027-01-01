@@ -157,6 +157,7 @@ typealias CaptionSink = (String, Bool, Double, Direction, Double?) -> Void
 /// which can encompass several shorter English dictation results.
 @MainActor final class CaptionSelector {
     private let emit: CaptionSink
+    private let review: CaptionReview?
     private var draft: SpeechCandidate?
     private var bilingualDraft: SpeechCandidate?
     private var stableHan = false
@@ -168,7 +169,18 @@ typealias CaptionSink = (String, Bool, Double, Direction, Double?) -> Void
     private var committed: SpeechCandidate?
     private var stopped = false
 
-    init(emit: @escaping CaptionSink) { self.emit = emit }
+    init(review: CaptionReview? = nil, emit: @escaping CaptionSink) {
+        self.review = review
+        self.emit = emit
+        review?.onReady = { [weak self] in self?.finishAgreement() }
+    }
+
+    private func finishAgreement() {
+        guard !stopped, let review else { return }
+        if let bilingual, bilingual.hasHan, english.isEmpty, review.corroborates(bilingual) { flush() }
+        else if bilingual == nil, english.count == 1, let item = english.first,
+                !tracking(item), review.corroborates(item) { flush() }
+    }
 
     func receive(_ item: SpeechCandidate) {
         guard !stopped, item.start.isFinite, item.end.isFinite, item.end > item.start else { return }
@@ -206,6 +218,7 @@ typealias CaptionSink = (String, Bool, Double, Direction, Double?) -> Void
             }
             english.append(item)
         }
+        review?.prime(item)
         if let other = bilingual, let last = english.last {
             // Allow a short window for a second English fragment, especially
             // when an embedded English expression occurs at the very end.
@@ -222,6 +235,7 @@ typealias CaptionSink = (String, Bool, Double, Direction, Double?) -> Void
             let uncertain = (item.confidence ?? 0.5) < 0.55 && item.end - item.start < 1.2
             schedule(milliseconds: uncertain ? 770 : 470)
         }
+        finishAgreement()
     }
 
     private func tracking(_ english: SpeechCandidate) -> Bool {
@@ -277,10 +291,10 @@ typealias CaptionSink = (String, Bool, Double, Direction, Double?) -> Void
         if first && item.translationDirection == .enToZh {
             previewDelay?.cancel()
             previewDelay = Task { @MainActor [weak self] in
-                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+                do { try await Task.sleep(for: .milliseconds(170)) } catch { return }
                 if let first = self?.draft, first.direction == .enToZh,
                    first.text.split(whereSeparator: \.isWhitespace).count <= 3 {
-                    do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+                    do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
                 }
                 guard let self, let draft = self.draft else { return }
                 self.previewDelay = nil
@@ -341,11 +355,13 @@ typealias CaptionSink = (String, Bool, Double, Direction, Double?) -> Void
             return
         }
         committed = winner
-        emit(winner.text, true, winner.end, winner.translationDirection, winner.confidence)
+        if let review { review.commit(winner) }
+        else { emit(winner.text, true, winner.end, winner.translationDirection, winner.confidence) }
     }
 
     func stop() {
         stopped = true
+        review?.stop()
         previewDelay?.cancel(); previewDelay = nil
         wait?.cancel(); wait = nil
         draft = nil; bilingualDraft = nil; bilingual = nil; committed = nil
@@ -365,14 +381,16 @@ struct CaptionFeed: Sendable {
 @MainActor final class CaptionLane {
     private var lanes = [SpeechLane]()
     private var selector: CaptionSelector?
-    var names: [String] { lanes.map(\.recognizerName) }
+    private(set) var review: CaptionReview?
+    var names: [String] { lanes.map(\.recognizerName) + (review.map { [$0.name] } ?? []) }
     var dropped: Int { lanes.reduce(0) { $0 + $1.dropped } }
 
     func prepare(language: CaptionLanguage, engine: Engine, allowDownload: Bool = true, adaptiveMic: Bool = false,
                  onResult: @escaping CaptionSink, onError: @escaping (String) -> Void) async throws -> CaptionFeed {
         var inputs = [SpeechInput]()
         let automatic = language == .automatic
-        let selector = automatic ? CaptionSelector(emit: onResult) : nil
+        review = automatic ? CaptionReview(engine: engine, emit: onResult) : nil
+        let selector = automatic ? CaptionSelector(review: review, emit: onResult) : nil
         self.selector = selector
         do {
             for direction in language.directions {
@@ -380,7 +398,8 @@ struct CaptionFeed: Sendable {
                 let lane = SpeechLane()
                 lanes.append(lane)
                 let feed = try await lane.prepareResults(direction: direction, hints: engine.speechHints(for: direction),
-                    allowDownload: allowDownload, confidence: automatic, adaptiveMic: adaptiveMic, onResult: { item in
+                    allowDownload: allowDownload, confidence: automatic, adaptiveMic: adaptiveMic,
+                    reviewWindow: direction == .zhToEn ? review?.window : nil, onResult: { item in
                         if let selector { selector.receive(item) }
                         else { onResult(item.text, item.final, item.end, item.direction, item.confidence) }
                     }, onError: onError)
@@ -394,7 +413,7 @@ struct CaptionFeed: Sendable {
     }
 
     func stop() async {
-        selector?.stop(); selector = nil
+        selector?.stop(); selector = nil; review = nil
         for lane in lanes { await lane.stop() }
         lanes.removeAll()
     }

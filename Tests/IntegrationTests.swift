@@ -175,6 +175,41 @@ import CoreML
         func candidate(_ direction: Direction, _ text: String, _ start: Double, _ end: Double, _ score: Double?) -> SpeechCandidate {
             SpeechCandidate(direction: direction, text: text, final: score != nil, start: start, end: end, confidence: score)
         }
+        let expert = CaptionTerms(professional: true, custom: "quantum annealing=量子退火")
+        func revised(_ original: String, _ other: String?, expertMode: Bool = true) -> String {
+            let terms = expertMode ? expert : CaptionTerms(professional: false, custom: "")
+            return terms.choose(candidate(.zhToEn, original, 0, 3, 0.85), other).text
+        }
+        try check(revised("检查一下 memory league。", "memory leak") == "检查一下 memory leak。",
+                  "an isolated recognized term repairs a matching span without losing the sentence")
+        try check(revised("检查一下 memory。", "memory leak") == "检查一下 memory leak。",
+                  "only the second decoder can supply a missing term ending")
+        try check(revised("这次用 sick like Volta 做实验", "这次用 cyclic voltammetry 做实验") == "这次用 cyclic voltammetry 做实验",
+                  "agreement on the full Chinese frame permits a different English word count")
+        try check(revised("请分析 quantum anneeling。", "quantum annealing") == "请分析 quantum annealing。",
+                  "custom spoken term uses the same audio evidence")
+        try check(revised("检查一下 memory league。", "memory leak", expertMode: false) == "检查一下 memory league。",
+                  "professional correction respects opt out")
+        try check(revised("这次的 memory limit", "memory leak") == "这次的 memory limit" &&
+                  revised("我想看 source code", "memory leak") == "我想看 source code",
+                  "unrelated glossary suggestions are rejected")
+        try check(revised("请用 3 个 API", "请用 8 个 API") == "请用 3 个 API" &&
+                  revised("请检查 CPU 接口", "请检查 GPU 接口") == "请检查 CPU 接口",
+                  "a second decoder cannot silently change numbers and acronyms")
+        try check(revised("我们检查 memory leak", nil) == "我们检查 memory leak" &&
+                  revised("请检查电路", "<|im_start|>") == "请检查电路",
+                  "missing or malformed auxiliary output preserves Apple captions")
+        try check(revised("之前的 memory 和现在的 memory", "memory leak") == "之前的 memory 和现在的 memory",
+                  "ambiguous partial term matches are not spliced")
+        let ring = CaptionWindow()
+        let silence = [Int16](repeating: 0, count: 32000)
+        silence.withUnsafeBufferPointer { pcm in
+            ring.append(pcm.baseAddress!, count: pcm.count, rate: 16000, start: 0)
+        }
+        try check(ring.clip(from: 0.4, to: 1.4)?.count == 32000 && ring.clip(from: 0, to: .infinity) == nil,
+                  "the auxiliary recognizer sees only a bounded, timed PCM slice")
+        ring.stop()
+        try check(ring.clip(from: 0.4, to: 1.4) == nil, "stop releases the auxiliary audio window")
         try check(!candidate(.zhToEn, "Hello world。", 0, 1, 0.9).hasHan &&
                   candidate(.zhToEn, "Hello world。", 0, 1, 0.9).translationDirection == .enToZh,
                   "Chinese punctuation alone does not turn English speech into mixed speech")

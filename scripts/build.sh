@@ -19,7 +19,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleDisplayName</key><string>Translator</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>0.1.0</string>
-<key>CFBundleVersion</key><string>15</string>
+<key>CFBundleVersion</key><string>16</string>
 <key>LSMinimumSystemVersion</key><string>26.0</string>
 <key>LSUIElement</key><true/>
 <key>NSMicrophoneUsageDescription</key><string>仅在你主动开始语音输入或麦克风字幕时采集，本地识别，不保存录音。</string>
@@ -29,6 +29,15 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 cp -R ThirdPartyLicenses "$APP/Contents/Resources/"
+if [ -x .build/CaptionASR/Helpers/CaptionASR ]; then
+    if [ Tools/CaptionASR.cpp -nt .build/CaptionASR/Helpers/CaptionASR ]; then
+        ./scripts/build-caption-asr.sh
+    fi
+    mkdir -p "$APP/Contents/Helpers" "$APP/Contents/Resources/MLX"
+    cp .build/CaptionASR/Helpers/CaptionASR "$APP/Contents/Helpers/"
+    cp .build/CaptionASR/Frameworks/*.dylib "$APP/Contents/Resources/MLX/"
+    cp .build/CaptionASR/Frameworks/mlx.metallib "$APP/Contents/Resources/MLX/"
+fi
 codesign --force --sign - --identifier com.personal.translator "$APP"
 codesign --verify --strict --verbose=2 "$APP"
 plutil -lint "$APP/Contents/Info.plist"

@@ -49,6 +49,14 @@ FluidAudio 声纹相关权重的许可证分开审查：
 
 评测脚本沿用 [FLEURS](https://huggingface.co/datasets/google/fleurs) 和 [ASCEND](https://huggingface.co/datasets/CAiRE/ASCEND) 的官方测试集，按验收记录中的版本在本地抽样。仓库只包含评测代码与汇总结果。没有分发录音和转录。
 
+## 构建号 16 的离线语音复核
+
+- [Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR) 的官方识别模型和 [MLX 量化版](https://huggingface.co/mlx-community/Qwen3-ASR-1.7B-4bit) 采用 Apache-2.0。选用 1.7B 四位量化版，固定版本 `78a389c776a5483b2d0d4ea5494e11012e0d6159`。对照为 [0.6B 四位版](https://huggingface.co/mlx-community/Qwen3-ASR-0.6B-4bit)，版本 `313d850181767edf09f00a9c289becca70e58cd0`。两组权重均使用 Hugging Face 的 LFS SHA-256 核对。仓库不重新分发权重。本机词表由对应模型的字节级 BPE 词表转换得到，转换脚本及输出摘要见安装程序。
+- [MLX](https://github.com/ml-explore/mlx) 0.33.0 采用 MIT。取 PyPI 的 [mlx-metal](https://pypi.org/project/mlx-metal/0.33.0/) macOS 26 arm64 构建，使用其头文件、libmlx、libjaccl 和 Metal 库。本机编译 C++ 推理程序，运行时不依赖 Python。该二进制库的最低部署版本为 26.2。保留 [MLX 许可](ThirdPartyLicenses/MLX.txt) 及 [Apache-2.0 文本](ThirdPartyLicenses/Apache-2.0.txt)。同时按 [MLX 依赖说明](https://github.com/ml-explore/mlx/blob/v0.33.0/ACKNOWLEDGMENTS.md) 保留 [PocketFFT、metal-cpp 版权及许可](ThirdPartyLicenses/MLX-Dependencies.txt)。
+- 本地 C++ 推理实现参考 [antirez/qwen-asr](https://github.com/antirez/qwen-asr/tree/924694251d9e0f18e5d86bbd06aa3ab5f870002d) 中的模型结构、提示 token 及声学特征处理，保留其 [MIT 许可](ThirdPartyLicenses/qwen-asr.txt)。本项目直接使用 MLX 算子实现短语识别，限制最大帧数、生成长度及排队数量。
+- 还查阅了 [FireRedASR2S](https://github.com/FireRedTeam/FireRedASR2S) 和 [Fun-ASR](https://github.com/QwenAudio/Fun-ASR) 的公开结果。公开报告中的语料、硬件和流式限制不同，本机仅对两个 Qwen3-ASR 规格做同批识别对照。未集成另外两家的代码或权重。
+- 纯本机语音复核与百炼云翻译相互独立。辅助进程只读本地模型和匿名管道，使用禁止联网的沙箱。只有用户启动自动字幕才接收应用的音频。评测时使用相同网络限制，不申请音频设备或读取用户词表。
+
 ## 项目许可
 
 项目尚未选定整体许可证。已移植代码保留上游版权及许可声明。第三方许可文本见 [ThirdPartyLicenses](ThirdPartyLicenses/)，目录同时收录了尚未引入的候选依赖。

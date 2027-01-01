@@ -109,7 +109,7 @@ private struct Clip {
             inputs.append(feed)
         }
         start = clock
-        log(["event":"ready","boot":start-boot])
+        log(["event":"ready","boot":start-boot,"models":lanes.map(\.names)])
         var tick = 0
         for pair in pairs {
             let blocks = pair.map(\.count).max()! + 125
@@ -126,10 +126,15 @@ private struct Clip {
                 for (k, clip) in pair.enumerated() { inputs[k].send(try clip.block(i)) }
             }
         }
+        let reviews = lanes.compactMap(\.review)
+        let checks = reviews.reduce(0) { $0 + $1.checks }
+        let changes = reviews.reduce(0) { $0 + $1.revisions }
+        let timeouts = reviews.reduce(0) { $0 + $1.expired }
         for lane in lanes { await lane.stop() }
         try await Task.sleep(for: .seconds(1))
         let lost = inputs.reduce(0) { $0 + $1.dropped }
-        log(["event":"done", "lost":lost, "cloud":cloud, "errors":errors, "worst":worst])
+        log(["event":"done", "lost":lost, "cloud":cloud, "errors":errors, "worst":worst,
+             "reviews":checks, "changes":changes, "timeouts":timeouts])
         guard errors == 0, cloud == 0, lost == 0, !controller.running else { throw CoreError.message("测试异常") }
     }
 
